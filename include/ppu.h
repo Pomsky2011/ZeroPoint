@@ -86,6 +86,10 @@ public:
     PPU();
     ~PPU();
 
+    // Tests only: draw blending blits with the per-pixel reference loop instead of the row blitter (the same pixels,
+    // slower). Not machine state: it is never hashed, saved or reset.
+    void setReferenceBlits(bool on) { referenceBlits = on; }
+
     // Clock the PPU by one cycle
     void tick();
 
@@ -552,6 +556,7 @@ private:
     // dispatch time - never the live current* tile/position registers,
     // which may have moved on to a different draw by the time this runs.
     void executeBlit(const BlitChannel& channel);
+    bool referenceBlits = false;   // see setReferenceBlits
 
     // Push a return address onto the PPU stack (SP grows upward, matching the
     // ppuasm PUSH/RET shorthands). Shared by every interrupt-entry path and

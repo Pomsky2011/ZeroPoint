@@ -1390,63 +1390,51 @@ void PPU::loadPalette256() {
     }
 }
 
-uint32_t PPU::blendColors(uint32_t src, uint32_t dst, uint8_t mode, uint8_t alpha) {
-    // Extract RGBA components from source (new pixel)
-    uint8_t srcR = (src >> 24) & 0xFF;
-    uint8_t srcG = (src >> 16) & 0xFF;
-    uint8_t srcB = (src >> 8) & 0xFF;
-    uint8_t srcA = src & 0xFF;
+namespace {
 
-    // Extract RGBA components from destination (existing pixel)
-    uint8_t dstR = (dst >> 24) & 0xFF;
-    uint8_t dstG = (dst >> 16) & 0xFF;
-    uint8_t dstB = (dst >> 8) & 0xFF;
-
-    uint8_t blendR = 0, blendG = 0, blendB = 0, outA = 0;
-
-    // Apply translucency alpha (0-15 range mapped to 0-255)
-    uint16_t alphaFull = (alpha << 4) | alpha;  // 0-15 -> 0-255
-
-    switch (mode) {
-        case 0:  // Multiply (darken)
-            blendR = (srcR * dstR) >> 8;
-            blendG = (srcG * dstG) >> 8;
-            blendB = (srcB * dstB) >> 8;
-            outA = (srcA * alphaFull) >> 8;
-            break;
-
-        case 1:  // Average (50/50 blend)
-            blendR = (srcR + dstR) >> 1;
-            blendG = (srcG + dstG) >> 1;
-            blendB = (srcB + dstB) >> 1;
-            outA = (srcA * alphaFull) >> 8;
-            break;
-
-        case 2:  // Subtract (color subtraction)
-            blendR = (dstR > srcR) ? (dstR - srcR) : 0;
-            blendG = (dstG > srcG) ? (dstG - srcG) : 0;
-            blendB = (dstB > srcB) ? (dstB - srcB) : 0;
-            outA = (srcA * alphaFull) >> 8;
-            break;
-
-        case 3:  // Add (lighten/additive)
-            blendR = std::min(255, srcR + dstR);
-            blendG = std::min(255, srcG + dstG);
-            blendB = std::min(255, srcB + dstB);
-            outA = (srcA * alphaFull) >> 8;
-            break;
-
-        default:
-            return src;
+// One blend mode of PPU::blendColors, the arithmetic written once so the per-pixel reference and the row blitter
+// (blendRows16) cannot drift apart. `alpha` is the translucency nibble.
+template <int MODE>
+inline uint32_t blendCore(uint32_t src, uint32_t dst, uint8_t alpha) {
+    const uint8_t srcR = (src >> 24) & 0xFF;
+    const uint8_t srcG = (src >> 16) & 0xFF;
+    const uint8_t srcB = (src >> 8) & 0xFF;
+    const uint8_t srcA = src & 0xFF;
+    const uint8_t dstR = (dst >> 24) & 0xFF;
+    const uint8_t dstG = (dst >> 16) & 0xFF;
+    const uint8_t dstB = (dst >> 8) & 0xFF;
+    uint8_t blendR = 0, blendG = 0, blendB = 0;
+    const uint16_t alphaFull = (alpha << 4) | alpha;  // 0-15 -> 0-255
+    const uint8_t outA = (srcA * alphaFull) >> 8;
+    if constexpr (MODE == 0) {          // Multiply (darken)
+        blendR = (srcR * dstR) >> 8; blendG = (srcG * dstG) >> 8; blendB = (srcB * dstB) >> 8;
+    } else if constexpr (MODE == 1) {   // Average (50/50 blend)
+        blendR = (srcR + dstR) >> 1; blendG = (srcG + dstG) >> 1; blendB = (srcB + dstB) >> 1;
+    } else if constexpr (MODE == 2) {   // Subtract (color subtraction)
+        blendR = (dstR > srcR) ? (dstR - srcR) : 0;
+        blendG = (dstG > srcG) ? (dstG - srcG) : 0;
+        blendB = (dstB > srcB) ? (dstB - srcB) : 0;
+    } else {                            // Add (lighten/additive)
+        blendR = std::min(255, srcR + dstR); blendG = std::min(255, srcG + dstG); blendB = std::min(255, srcB + dstB);
     }
-
     // Alpha blend the mode-specific result over the destination pixel.
-    uint16_t blend = alphaFull;
-    uint8_t outR = ((blendR * blend) + (dstR * (255 - blend))) >> 8;
-    uint8_t outG = ((blendG * blend) + (dstG * (255 - blend))) >> 8;
-    uint8_t outB = ((blendB * blend) + (dstB * (255 - blend))) >> 8;
-
+    const uint16_t blend = alphaFull;
+    const uint8_t outR = ((blendR * blend) + (dstR * (255 - blend))) >> 8;
+    const uint8_t outG = ((blendG * blend) + (dstG * (255 - blend))) >> 8;
+    const uint8_t outB = ((blendB * blend) + (dstB * (255 - blend))) >> 8;
     return (outR << 24) | (outG << 16) | (outB << 8) | outA;
+}
+
+} // namespace
+
+uint32_t PPU::blendColors(uint32_t src, uint32_t dst, uint8_t mode, uint8_t alpha) {
+    switch (mode) {
+        case 0: return blendCore<0>(src, dst, alpha);
+        case 1: return blendCore<1>(src, dst, alpha);
+        case 2: return blendCore<2>(src, dst, alpha);
+        case 3: return blendCore<3>(src, dst, alpha);
+        default: return src;
+    }
 }
 
 namespace {
@@ -1572,6 +1560,56 @@ void blitRowsFor(const BlitRows& a, bool transparent, bool hflip) {
     }
 }
 
+// RGBA16 pixels as the blender sees them: 5-bit channels widened to 8 (what the per-pixel path reads back).
+inline uint32_t rgba16To32(uint16_t rgb16) {
+    const uint32_t r5 = (rgb16 >> 1) & 0x1F, g5 = (rgb16 >> 6) & 0x1F, b5 = (rgb16 >> 11) & 0x1F;
+    const uint32_t r8 = (r5 << 3) | (r5 >> 2), g8 = (g5 << 3) | (g5 >> 2), b8 = (b5 << 3) | (b5 >> 2);
+    return (r8 << 24) | (g8 << 16) | (b8 << 8) | ((rgb16 & 1) ? 0xFF : 0x00);
+}
+
+// A blending blit in RGBA16, a row at a time with every per-blit constant hoisted: the same pixels in the same order
+// as the per-pixel reference loop in executeBlit (which also reads the framebuffer back one pixel at a time), minus
+// the per-pixel re-derivation of the row address, the translucency, the blend mode and the 5/8-bit conversions.
+//   tc    : the translucency-applied color of each palette index (16 or 256 entries)
+//   alpha : the channel's translucency nibble for its tile slot; nothing blends with 0, nor over a pixel that is 0
+template <int MODE, bool IS4>
+void blendRows16(Display* display, const uint8_t* tile, const uint32_t* tc, uint8_t alpha, bool transparent,
+                 bool hflip, bool vflip, int x, int y, int t0, int t1, int c0, int c1) {
+    for (int ty = t0; ty < t1; ty++) {
+        uint8_t* row = display->rowBase(y + ty);
+        if (row == nullptr) continue;   // outside the window: every store of this row is dropped
+        const int sy = vflip ? 7 - ty : ty;
+        uint8_t* px = row + static_cast<ptrdiff_t>(x + c0) * 2;
+        for (int tx = c0; tx < c1; tx++, px += 2) {
+            const int sx = hflip ? 7 - tx : tx;
+            unsigned idx;
+            if constexpr (IS4) {
+                const uint8_t b = tile[(sy * 8 + sx) / 2];
+                idx = (sx & 1) ? (b & 0x0F) : (b >> 4);
+            } else {
+                idx = tile[sy * 8 + sx];
+            }
+            uint32_t color = tc[idx];
+            if (transparent && (color & 0xFF) == 0) continue;
+            if (alpha > 0) {
+                const uint16_t dst16 = get16(px);
+                if (dst16 != 0) color = blendCore<MODE>(color, rgba16To32(dst16), alpha);
+            }
+            put16(px, Display::color32To16(color));
+        }
+    }
+}
+
+template <bool IS4>
+void blendRows16For(int mode, Display* d, const uint8_t* tile, const uint32_t* tc, uint8_t alpha, bool transparent,
+                    bool hflip, bool vflip, int x, int y, int t0, int t1, int c0, int c1) {
+    switch (mode) {
+        case 1: blendRows16<1, IS4>(d, tile, tc, alpha, transparent, hflip, vflip, x, y, t0, t1, c0, c1); break;
+        case 2: blendRows16<2, IS4>(d, tile, tc, alpha, transparent, hflip, vflip, x, y, t0, t1, c0, c1); break;
+        default: blendRows16<3, IS4>(d, tile, tc, alpha, transparent, hflip, vflip, x, y, t0, t1, c0, c1); break;
+    }
+}
+
 } // namespace
 
 void PPU::executeBlit(const BlitChannel& channel) {
@@ -1653,6 +1691,27 @@ void PPU::executeBlit(const BlitChannel& channel) {
             }
             return;
         }
+    }
+
+    // Blending in RGBA16 (the only mode a blend mode can be set in) from the top row down: the row blitter, which gives
+    // the same framebuffer as the per-pixel loop below (test_blend_rows). A tile that starts above row 0 keeps to the
+    // per-pixel loop, where a row's slot goes by its signed remainder.
+    if (channel.blendMode >= 1 && channel.blendMode <= 3 && !referenceBlits &&
+        display->getRenderMode() == RenderMode::RGBA16 && y + t0 >= 0) {
+        if (t0 >= t1) return;
+        const int c0 = std::clamp(-x, 0, 8);
+        const int c1 = std::clamp(FB_WIDTH - x, 0, 8);
+        if (c0 >= c1) return;
+        // The translucency-applied palette. Built here and not from tileLut/tileLut256: those caches keep their own
+        // bookkeeping (warm-up counts), which a blit that never used them must not move.
+        uint32_t tc[256];
+        const int entries = is4bpp ? 16 : 256;
+        for (int i = 0; i < entries; i++) tc[i] = applyTranslucency(is4bpp ? palette16Expanded[i] : palette256[i], channel.tileId);
+        const uint8_t* tile = tileStorage[channel.tileBank][channel.tileId].data();
+        const uint8_t alpha = channel.translucency[channel.tileId & 0x03];
+        if (is4bpp) blendRows16For<true>(channel.blendMode, display, tile, tc, alpha, transparent, hflip, vflip, x, y, t0, t1, c0, c1);
+        else blendRows16For<false>(channel.blendMode, display, tile, tc, alpha, transparent, hflip, vflip, x, y, t0, t1, c0, c1);
+        return;
     }
 
     // The per-pixel reference: blending (it reads the framebuffer back) and 8bpp while its palette is still settling.

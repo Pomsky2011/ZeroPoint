@@ -369,23 +369,6 @@ Color32 Display::color16To32(Color16 color) {
     return (r8 << 24) | (g8 << 16) | (b8 << 8) | a8;
 }
 
-Color16 Display::color32To16(Color32 color) {
-    // Extract 8-bit components from 32-bit color
-    uint8_t r8 = (color >> 24) & 0xFF;
-    uint8_t g8 = (color >> 16) & 0xFF;
-    uint8_t b8 = (color >> 8) & 0xFF;
-    uint8_t a8 = color & 0xFF;
-
-    // Convert 8-bit to 5-bit (divide by 8)
-    uint8_t r5 = r8 >> 3;
-    uint8_t g5 = g8 >> 3;
-    uint8_t b5 = b8 >> 3;
-    uint8_t a1 = (a8 > 127) ? 1 : 0;
-
-    // Pack into 16-bit format: BBBBBGGGGGRRRRR-
-    return (b5 << 11) | (g5 << 6) | (r5 << 1) | a1;
-}
-
 } // namespace ZeroPoint
 
 namespace ZeroPoint {
