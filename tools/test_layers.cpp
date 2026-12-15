@@ -42,6 +42,7 @@ static Scene makeScene(std::mt19937& rng) {
         if (b < 2 && idx % 16 == 0) idx++;                // banks 0-1 are opaque tiles, 2-3 have see-through pixels
         s.tiles[b][t][p] = static_cast<uint8_t>(idx);
     }
+    for (int p = 0; p < 64; p++) s.tiles[3][63][p] = 16;   // bank 3 tile 63 is see-through whatever the palette: the raster tests cut holes in BG1 with it
     for (int l = 0; l < 2; l++) for (int c = 0; c < 64 * 64; c++) {
         const int bank = l == 0 ? rng() % 2 : rng() % 4;
         uint16_t attr = static_cast<uint16_t>(bank | 0x1000);
@@ -75,6 +76,42 @@ static void addSprites(Scene& s, std::mt19937& rng, int count, int tileBudget, b
             s.cells.push_back(attr);
         }
         used += sp.w * sp.h;
+        s.sprites.push_back(sp);
+    }
+}
+
+// Wide sprites, mostly off-screen: up to 200 tiles across (the cell store holds 256), anywhere from only its last pixel column to only its first showing,
+// and the same vertically, all four flips. They share one cell array, so what shows is the same cells whatever the clip. The builder launches only the
+// cells on the screen: the per-pixel reference draws all of them, so a wrong clip (an off-by-one cell, a mirrored sprite clipped from the wrong end) is a wrong pixel.
+static void addWideSprites(Scene& s, std::mt19937& rng, int count) {
+    s.sprites.clear(); s.cells.clear();
+    for (int c = 0; c < 256; c++) {
+        s.cells.push_back(static_cast<uint16_t>((rng() & 0xFF00) | (rng() % 64)));
+        uint16_t attr = static_cast<uint16_t>((rng() % 4) | 0x1000);
+        if (rng() & 1) attr |= 0x08;
+        if (rng() & 1) attr |= 0x10;
+        if (rng() % 3) attr |= 0x04;
+        s.cells.push_back(attr);
+    }
+    for (int i = 0; i < count; i++) {
+        ZPL_Sprite sp;
+        sp.w = static_cast<unsigned short>(i % 4 == 0 ? 20 + rng() % 13 : 33 + rng() % 168);   // some a bit under, most far over the screen's 32 tiles
+        sp.h = static_cast<unsigned short>(sp.w > 128 ? 1 : 1 + rng() % 2);
+        const int w8 = 8 * sp.w, h8 = 8 * sp.h;
+        switch (rng() % 5) {
+            case 0: sp.x = static_cast<short>(255); break;                                 // only its first pixel column shows
+            case 1: sp.x = static_cast<short>(1 - w8); break;                              // only its last
+            case 2: sp.x = static_cast<short>(-w8 / 2 + int(rng() % 8)); break;            // only its middle
+            case 3: sp.x = static_cast<short>(-int(rng() % (w8 - 255 > 0 ? w8 - 255 : 1))); break;   // the left edge somewhere inside it
+            default: sp.x = static_cast<short>(int(rng() % (w8 + 255)) - w8 + 1); break;   // anywhere it shows at all
+        }
+        switch (rng() % 3) {
+            case 0: sp.y = static_cast<short>(int(rng() % 256) - int(rng() % 8)); break;
+            case 1: sp.y = static_cast<short>(255 - int(rng() % 4)); break;                // only the top rows at the bottom edge
+            default: sp.y = static_cast<short>(1 - h8 + int(rng() % 4)); break;            // only the bottom rows at the top edge
+        }
+        sp.flags = static_cast<unsigned short>((rng() & 1 ? ZPL_SPR_HFLIP : 0) | (rng() & 1 ? ZPL_SPR_VFLIP : 0));
+        sp.cells = ZPL_SPRCELLS;
         s.sprites.push_back(sp);
     }
 }
@@ -153,9 +190,21 @@ static void drawWindow(const Scene& s, std::vector<uint16_t>& frame) {
 
 static bool g_l0t = false;   // ZPL_CTRL_L0FLAGS = T: BG0 is transparent too (the default is opaque)
 
+// Raster layers (docs/ppu/layers.md "Raster layers"): per layer 0 plain, 1 per-line X scroll (a table of 256 words), 2 per-column Y displacement (33 words).
+// setControl writes the tables at the end of the frame block like a cart does, BG1's topmost.
+static int g_mode[2] = {0, 0};
+static std::vector<uint16_t> g_tab[2];
+static unsigned tabBytes(int l) { return g_mode[l] == 1 ? ZPL_TABX_BYTES : g_mode[l] == 2 ? ZPL_TABY_BYTES : 0; }
+static unsigned tabBytes() { return tabBytes(0) + tabBytes(1); }
+static void randomTables(std::mt19937& rng) {
+    for (int l = 0; l < 2; l++) { g_tab[l].assign(g_mode[l] == 1 ? 256 : 33, 0); for (uint16_t& v : g_tab[l]) v = static_cast<uint16_t>(rng() & 511); }
+}
+
 static void drawLayer(const Scene& s, std::vector<uint16_t>& frame, int l, const int sc[4]) {
     for (int sy = 0; sy < 256; sy++) for (int sx = 0; sx < 256; sx++) {
-        const int wx = (sx + sc[2 * l]) & 511, wy = (sy + sc[2 * l + 1]) & 511;
+        int wx = (sx + sc[2 * l]) & 511, wy = (sy + sc[2 * l + 1]) & 511;
+        if (g_mode[l] == 1) wx = (sx + g_tab[l][sy]) & 511;                             // per-line X: the table is the line's X scroll, the Y scroll is as ever
+        if (g_mode[l] == 2) wy = (sy + g_tab[l][(sx + (sc[2 * l] & 7)) >> 3]) & 511;   // per-column Y: the table is the world row at screen row 0 of the screen cell column
         const int c = (wy >> 3) * 64 + (wx >> 3);
         uint16_t w1 = s.map[l][c][1];
         if (l == 0 && g_l0t) w1 |= 0x04;                       // the queue's TRANSPARENT flag, whatever the cell's own T bit says
@@ -242,6 +291,9 @@ static unsigned loadWindow(System& sys, Scene& s) {
     return dropped;
 }
 
+// what the saturation runs actually put in a frame (printed with their verdict: a pass means nothing if the bands were empty)
+static unsigned g_statBand = 0, g_statFrame = 0, g_statWidest = 0, g_statRuns = 0;
+
 static unsigned loadSprites(System& sys, Scene& s) {
     PPU& ppu = sys.getPPU();
     for (size_t i = 0; i < s.cells.size(); i++) w16(ppu, ZPL_SPRCELLS + 2 * static_cast<uint16_t>(i), s.cells[i]);
@@ -249,11 +301,51 @@ static unsigned loadSprites(System& sys, Scene& s) {
     unsigned long uniform[ZPL_BANDS];
     for (int b = 0; b < ZPL_BANDS; b++) uniform[b] = g_budget;
     const unsigned dropped = zpl_build_lists_bands(s.sprites.data(), static_cast<unsigned>(s.sprites.size()), lists, g_winBase ? g_bandBudget : uniform);
+    unsigned framePieces = 0;
+    for (int b = 0; b < ZPL_BANDS; b++) {   // the "never lag" argument (docs/ppu/layers.md) needs every piece to launch at most 33 cells, the most that touch the screen
+        const unsigned hdr = lists[b][0] | (lists[b][1] << 8);
+        const unsigned total = (hdr & (ZPL_EXT_FLAG - 1)) + ((hdr & ZPL_EXT_FLAG) ? (lists[b][ZPL_EXT_OFF] | (lists[b][ZPL_EXT_OFF + 1] << 8)) + (lists[b][ZPL_EXT_OFF + 2] | (lists[b][ZPL_EXT_OFF + 3] << 8)) : 0);
+        for (unsigned j = 0; j < total; j++) {
+            const unsigned count = lists[b][2 + j * 14 + 2] | (lists[b][2 + j * 14 + 3] << 8);
+            g_statWidest = std::max(g_statWidest, count);
+            if (count > 33) { std::fprintf(stderr, "band %d piece %u launches %u cells: the builder must clip to the screen\n", b, j, count); std::exit(1); }
+        }
+        framePieces += total;
+        g_statBand = std::max(g_statBand, total);
+    }
+    g_statFrame = std::max(g_statFrame, framePieces);
+    g_statRuns++;
     static unsigned char stream[4096];
-    const unsigned n = zpl_pack_stream(lists, stream, sizeof stream - ZPL_STREAM_OFF);   // the PPU reads the packed stream after the scroll words
+    const unsigned n = zpl_pack_stream(lists, stream, sizeof stream - ZPL_STREAM_OFF - tabBytes());   // the raster tables take the end of the block   // the PPU reads the packed stream after the scroll words
     if (n == 0) { std::fprintf(stderr, "sprite stream does not fit\n"); std::exit(1); }
     for (unsigned k = 0; k < n; k++) ppu.writeMemory(static_cast<uint16_t>(g_nextBase + ZPL_STREAM_OFF + k), stream[k]);
     return dropped;
+}
+
+
+// Saturation placement. One frame block (4 KiB) holds ZPL_MAX_PIECES = 278 pieces, so a frame can never have every band carry the 15 a band may: it
+// has a run of consecutive full bands instead, which is the worst case for a backlog (each band starts behind the one before). place 0 puts the run at
+// the top of the screen, place 1 at the bottom, right before the frame wraps to the next one's band 0.
+// v = {sprites per band, width in tiles, y offset in the band}; a width of 64 or more is a giant with only its middle cells on screen.
+static void placeSaturation(Scene& s, const int v[3], int place, bool mixPrio) {
+    const int perBand = std::min(15, v[0] * (v[2] ? 2 : 1));
+    const int nb = std::min(static_cast<int>(ZPL_BANDS), (4088 - static_cast<int>(tabBytes()) - 6 * ZPL_BANDS - 220) / (14 * perBand + 6));
+    const int first = place ? ZPL_BANDS - nb : 0;
+    s.sprites.clear(); s.cells.clear();
+    const int ncells = std::max(4, std::min(v[1], 256));
+    for (int c = 0; c < ncells; c++) { s.cells.push_back(static_cast<uint16_t>(c % 63 + 1)); s.cells.push_back(static_cast<uint16_t>((c % 4) | 0x1000)); }
+    static const unsigned short prio[3] = {0, ZPL_SPR_PRIO_MID, ZPL_SPR_PRIO_BACK};
+    for (int band = first; band < first + nb; band++) for (int k = 0; k < v[0]; k++) {
+        ZPL_Sprite sp;
+        sp.w = static_cast<unsigned short>(v[1]); sp.h = 1;
+        sp.x = v[1] >= 64 ? static_cast<short>(-8 * (v[1] / 2) + k % 8)        // a giant: its middle cells are the ones showing
+             : v[1] >= 16 ? static_cast<short>(k % 8)                         // the very wide ones start at the left edge so every cell is on screen
+             : static_cast<short>((k * (256 / v[0] - 4)) % 224);
+        sp.y = static_cast<short>(8 * band + v[2]);
+        sp.flags = static_cast<unsigned short>((mixPrio ? prio[k % 3] : 0) | (v[1] >= 64 && (k & 1) ? ZPL_SPR_HFLIP : 0));
+        sp.cells = ZPL_SPRCELLS;
+        s.sprites.push_back(sp);
+    }
 }
 
 static int failures = 0;
@@ -265,6 +357,16 @@ static void setControl(PPU& ppu, const int sc[4], int sprites) {
     w16(ppu, ZPL_CTRL_L1FLAGS, 0);
     w16(ppu, ZPL_CTRL_L0FLAGS, g_l0t ? ZPL_F_TRANSPARENT : 0);
     w16(ppu, ZPL_CTRL_WINBASE, g_winBase);
+    w16(ppu, ZPL_CTRL_L0MODE, static_cast<uint16_t>(g_mode[0]));
+    w16(ppu, ZPL_CTRL_L1MODE, static_cast<uint16_t>(g_mode[1]));
+    for (int l = 1, end = g_nextBase + ZPL_FRAME_BLOCK; l >= 0; l--) {   // BG1's table is the topmost, BG0's just below it
+        end -= static_cast<int>(tabBytes(l));
+        if (g_mode[l] == 1) for (int i = 0; i < 256; i++) w16(ppu, static_cast<uint16_t>(end + 2 * i), g_tab[l][i]);
+        if (g_mode[l] == 2) for (int i = 0; i < ZPL_TABY_COLS; i++) {      // per-column Y: the world row split into the tile row (0..63) and the fine row (0..7)
+            w16(ppu, static_cast<uint16_t>(end + 2 * i), g_tab[l][i] >> 3);
+            w16(ppu, static_cast<uint16_t>(end + 2 * (ZPL_TABY_COLS + i)), g_tab[l][i] & 7);
+        }
+    }
     w16(ppu, ZPL_CTRL_LISTBASE, g_nextBase);                       // flip to the block just filled
     g_nextBase = g_nextBase == ZPL_LISTS ? ZPL_LISTS2 : ZPL_LISTS;   // and fill the other one next time
     w16(ppu, ZPL_CTRL_RUN, 1);   // the PPU idles (serving tile uploads) until told to run
@@ -346,6 +448,7 @@ int main(int argc, char** argv) {
         std::fclose(f);
     } else { std::fprintf(stderr, "cannot read %s\n", argv[1]); return 1; }
     const bool verbose = std::getenv("LAYERS_VERBOSE") != nullptr;
+    const bool satOnly = std::getenv("LAYERS_SATONLY") != nullptr;   // only the shipped-budget saturation: for the --pad builds, whose code overruns the window tables
 
     std::mt19937 rng(seed);
     Scene scene = makeScene(rng);
@@ -361,7 +464,7 @@ int main(int argc, char** argv) {
     ppu.loadMicrocode(code.data(), code.size(), 0);   // palette is loaded by the microcode itself, after the tile uploads
     ppu.setExecutionPointer(0);
 
-    struct Case { const char* name; int sc[4]; int sprites; int count; int budget; };
+    struct Case { const char* name; int sc[4]; int sprites; int count; int budget; bool wide; };
     const Case cases[] = {
         {"BG only, tile-aligned scroll",            {0, 0, 0, 0},          0, 0, 0},
         {"BG only, fine X and Y on both layers",    {3, 3, 5, 6},          0, 0, 0},
@@ -370,12 +473,17 @@ int main(int argc, char** argv) {
         {"sprites, fine scroll",                    {3, 3, 5, 6},          1, 14, 40},
         {"sprites, aligned scroll",                 {0, 0, 0, 0},          1, 14, 40},
         {"sprites, wrapping scroll",                {457, 301, 130, 509},  1, 20, 60},
+        {"wide sprites, mostly off-screen, fine scroll",      {3, 3, 5, 6},          1, 6, 0, true},
+        {"wide sprites, mostly off-screen, aligned scroll",   {0, 0, 0, 0},          1, 6, 0, true},
+        {"wide sprites, mostly off-screen, wrapping scroll",  {457, 301, 130, 509},  1, 6, 0, true},
+        {"wide sprites, many",                                {3, 3, 5, 6},          1, 12, 0, true},
     };
+    if (!satOnly) {
     for (const Case& c : cases) {
         unsigned dropped = 0;
         clearWindow(scene); loadWindow(sys, scene);
         for (int tries = 0; tries < 60; tries++) {   // the reference draws every sprite, so judge scenes the budget admits whole
-            addSprites(scene, rng, c.count, c.budget);
+            if (c.wide) addWideSprites(scene, rng, c.count); else addSprites(scene, rng, c.count, c.budget);
             dropped = loadSprites(sys, scene);
             if (dropped == 0) break;
         }
@@ -392,7 +500,9 @@ int main(int argc, char** argv) {
         if (!ok) failures++;
         w16(ppu, 0x0364, 0);
     }
+    }
 
+    if (!satOnly) {
     {   // the window layer: boxes of each kind over every scroll, with and without sprites (which it covers), against the per-pixel reference
         struct WinCase { const char* name; int sc[4]; int scene; int sprites; int sprBudget; unsigned long budget; };
         const WinCase wcases[] = {
@@ -436,18 +546,24 @@ int main(int argc, char** argv) {
         g_budget = ZPL_BAND_BUDGET;
         clearWindow(scene); loadWindow(sys, scene);
     }
+    }
 
     std::vector<unsigned long> budgetList = {ZPL_BAND_BUDGET};   // LAYERS_BUDGET=a,b,c: the saturation tests run at each
     if (const char* list = std::getenv("LAYERS_BUDGET")) { budgetList.clear(); for (const char* q = list; *q;) { budgetList.push_back(std::strtoul(q, const_cast<char**>(&q), 10)); if (*q == ',') q++; } }
 
+    if (!satOnly) {
     for (size_t wbi = 0; wbi < budgetList.size(); wbi++) {   // saturation with a window: whatever the window shape, the sprites the builder still admits never make a band late
         g_budget = budgetList[wbi];
-        std::printf("== saturation with the window layer at a per-band budget of %lu, fine scroll on both layers\n", g_budget);
+        std::printf("== saturation with the window layer at a per-band budget of %lu, fine scroll on both layers\n", g_budget); g_statBand = g_statFrame = g_statWidest = g_statRuns = 0;
         static const int scrolls[][4] = {{3, 3, 5, 6}, {0, 0, 0, 0}, {1, 7, 2, 4}, {7, 1, 6, 2}, {5, 5, 0, 3}};
-        const int variants[][3] = {{2, 4, 0}, {4, 2, 0}, {8, 1, 5}, {4, 4, 0}, {6, 4, 3}, {16, 4, 3}, {16, 1, 7}, {15, 16, 2}, {15, 32, 0}, {15, 32, 0}, {15, 32, 5}};
+        const int variants[][3] = {{2, 4, 0}, {4, 2, 0}, {8, 1, 5}, {4, 4, 0}, {6, 4, 3}, {16, 4, 3}, {16, 1, 7}, {15, 16, 2}, {15, 32, 0}, {15, 32, 0}, {15, 32, 5}, {15, 64, 3}, {15, 128, 0}, {15, 200, 7}};
         const char* shapeNames[] = {"solid 28x12", "solid full-width strip", "solid 1-wide column", "overlay 4 + glass 3", "solid 2-wide + overlay", "overlay and glass on the same rows", "solid 12x32 (tall)"};
         int lateRuns = 0;
-        for (int shape = 0; shape < 7; shape++) for (const auto& sc : scrolls) for (const auto& v : variants) {
+        // the layers' raster modes: plain, and both layers per-column Y (the most producer work per band); LAYERS_RASTER_ALL=1 runs every combination
+        static const int wcfgs[5][2] = {{0, 0}, {2, 2}, {1, 1}, {1, 2}, {2, 1}};
+        const int nwcfg = std::getenv("LAYERS_RASTER_ALL") ? 5 : 2;
+        for (int wcfg = 0; wcfg < nwcfg; wcfg++) for (int shape = 0; shape < 7; shape++) for (const auto& sc : scrolls) for (const auto& v : variants) for (int place = 0; place < 2; place++) {
+            g_mode[0] = wcfgs[wcfg][0]; g_mode[1] = wcfgs[wcfg][1]; randomTables(rng);
             clearWindow(scene);
             scene.fill[0] = 3; scene.fill[1] = 0x1000; scene.glassMode = ZPL_GLASS_AVERAGE;
             switch (shape) {
@@ -460,37 +576,32 @@ int main(int argc, char** argv) {
                 default: addBox(scene, rng, 6, 0, 12, 32, ZPL_BOX_SOLID); break;
             }
             loadWindow(sys, scene);
-            scene.sprites.clear(); scene.cells.clear();
-            for (int c = 0; c < 4; c++) { scene.cells.push_back(static_cast<uint16_t>(c + 1)); scene.cells.push_back(static_cast<uint16_t>((c % 4) | 0x1000)); }
-            for (int band = 0; band < 32; band++) for (int k = 0; k < v[0]; k++) {
-                ZPL_Sprite sp;
-                sp.w = static_cast<unsigned short>(v[1]); sp.h = 1;
-                sp.x = v[1] >= 16 ? static_cast<short>(k % 8) : static_cast<short>((k * (256 / v[0] - 4)) % 224);   // the very wide ones start at the left edge so every cell is on screen sp.y = static_cast<short>(8 * band + v[2]);
-                sp.flags = 0; sp.cells = ZPL_SPRCELLS;
-                scene.sprites.push_back(sp);
-            }
+            placeSaturation(scene, v, place, false);
             const unsigned dropped = loadSprites(sys, scene);
             setControl(ppu, sc, 1);
             for (int f = 0; f < 4; f++) sys.runCycles(System::CYCLES_PER_FRAME);
             w16(ppu, 0x0364, 0);
             for (int f = 0; f < 4; f++) sys.runCycles(System::CYCLES_PER_FRAME);
             const int status = ppu.readMemory(0x0364);
-            if (status & 3) std::printf("  LATE: window %s, %d sprites of %d tiles per band at +%d, scroll %d,%d,%d,%d: %u pieces dropped; bits %d\n", shapeNames[shape], v[0], v[1], v[2], sc[0], sc[1], sc[2], sc[3], dropped, status & 3);
+            if (status & 3) std::printf("  LATE: window %s, %d sprites of %d tiles per band at +%d, scroll %d,%d,%d,%d, run at the %s, layer modes %d/%d: %u pieces dropped; bits %d\n", shapeNames[shape], v[0], v[1], v[2], sc[0], sc[1], sc[2], sc[3], place ? "bottom" : "top", g_mode[0], g_mode[1], dropped, status & 3);
             lateRuns += status & 3 ? 1 : 0;
             w16(ppu, 0x0364, 0);
         }
+        g_mode[0] = g_mode[1] = 0;
         const bool ok = lateRuns == 0;
         std::printf("  %s: saturated bands under a window never go late at %lu\n", ok ? "ok  " : "FAIL", g_budget);
+        std::printf("     (%u frames loaded: up to %u pieces in a band, %u in a frame, widest piece %u cells)\n", g_statRuns, g_statBand, g_statFrame, g_statWidest);
         if (!ok && wbi == 0) failures++;
         clearWindow(scene); loadWindow(sys, scene);
         g_budget = ZPL_BAND_BUDGET;
+    }
     }
 
     {   // saturation at the shipped budget, then (LAYERS_BUDGET=1) a sweep of the budget to find where it stops fitting
         const std::vector<unsigned long>& budgets = budgetList;
         for (size_t bi = 0; bi < budgets.size(); bi++) {
             g_budget = budgets[bi];
-            std::printf("== saturation at a per-band budget of %lu channel-cycles, fine scroll on both layers\n", g_budget);
+            std::printf("== saturation at a per-band budget of %lu channel-cycles, fine scroll on both layers\n", g_budget); g_statBand = g_statFrame = g_statWidest = g_statRuns = 0;
             static int scrolls[64][4] = {{3, 3, 5, 6}, {0, 0, 0, 0}, {1, 7, 2, 4}, {7, 1, 6, 2}, {5, 5, 0, 3}};
             size_t nScrolls = 5;
             if (std::getenv("LAYERS_ALLPHASES")) {   // every (fine Y of BG0, fine Y of BG1) pair: the background's cost depends on nothing else
@@ -499,36 +610,33 @@ int main(int argc, char** argv) {
             }
             int lateRuns = 0;
             // {sprites per band, width in tiles, y offset inside the band}: all share one 4-cell array, so nothing but the budget limits them
-            const int variants[][3] = {{2, 4, 0}, {2, 4, 3}, {4, 2, 0}, {8, 1, 5}, {4, 4, 0}, {6, 4, 3}, {16, 4, 3}, {16, 1, 7}, {15, 16, 2}, {15, 32, 0}, {15, 32, 0}, {15, 32, 5}};
-            for (size_t si = 0; si < nScrolls; si++) for (const auto& v : variants) {
+            const int variants[][3] = {{2, 4, 0}, {2, 4, 3}, {4, 2, 0}, {8, 1, 5}, {4, 4, 0}, {6, 4, 3}, {16, 4, 3}, {16, 1, 7}, {15, 16, 2}, {15, 32, 0}, {15, 32, 0}, {15, 32, 5}, {15, 64, 3}, {15, 128, 0}, {15, 200, 7}};
+            static const int rcfgs[5][2] = {{0, 0}, {1, 1}, {2, 2}, {1, 2}, {2, 1}};   // each layer's raster mode: plain, per-line X, per-column Y, in the combinations
+            for (int rcfg = 0; rcfg < 5; rcfg++) for (size_t si = 0; si < nScrolls; si++) for (const auto& v : variants) for (int place = 0; place < 2; place++) {
                 const int* sc = scrolls[si];
+                g_mode[0] = rcfgs[rcfg][0]; g_mode[1] = rcfgs[rcfg][1]; randomTables(rng);
                 if (std::getenv("LAYERS_ALLPHASES") && !(v[0] == 16 || v[0] == 15 || v[0] == 6 || (v[0] == 4 && v[1] == 4))) continue;
-                scene.sprites.clear(); scene.cells.clear();
-                for (int c = 0; c < 4; c++) { scene.cells.push_back(static_cast<uint16_t>(c + 1)); scene.cells.push_back(static_cast<uint16_t>((c % 4) | 0x1000)); }
-                for (int band = 0; band < 32; band++) for (int k = 0; k < v[0]; k++) {
-                    ZPL_Sprite sp;
-                    sp.w = static_cast<unsigned short>(v[1]); sp.h = 1;
-                    sp.x = v[1] >= 16 ? static_cast<short>(k % 8) : static_cast<short>((k * (256 / v[0] - 4)) % 224);   // the very wide ones start at the left edge so every cell is on screen sp.y = static_cast<short>(8 * band + v[2]);
-                    sp.flags = 0; sp.cells = ZPL_SPRCELLS;
-                    scene.sprites.push_back(sp);
-                }
+                placeSaturation(scene, v, place, false);
                 const unsigned dropped = loadSprites(sys, scene);
                 setControl(ppu, sc, 1);
                 for (int f = 0; f < 4; f++) sys.runCycles(System::CYCLES_PER_FRAME);
                 w16(ppu, 0x0364, 0);
                 for (int f = 0; f < 4; f++) sys.runCycles(System::CYCLES_PER_FRAME);
                 const int status = ppu.readMemory(0x0364);
-                if (status & 3) std::printf("  LATE: %2d sprites of %d tiles per band at +%d, scroll %d,%d,%d,%d: %u pieces dropped; bits %d\n", v[0], v[1], v[2], sc[0], sc[1], sc[2], sc[3], dropped, status & 3);
+                if (status & 3) std::printf("  LATE: %2d sprites of %d tiles per band at +%d, scroll %d,%d,%d,%d, run at the %s, layer modes %d/%d: %u pieces dropped; bits %d\n", v[0], v[1], v[2], sc[0], sc[1], sc[2], sc[3], place ? "bottom" : "top", g_mode[0], g_mode[1], dropped, status & 3);
                 lateRuns += status & 3 ? 1 : 0;
                 w16(ppu, 0x0364, 0);
             }
+            g_mode[0] = g_mode[1] = 0;
             const bool ok = lateRuns == 0;
             std::printf("  %s: saturated bands never go late at %lu\n", ok ? "ok  " : "FAIL", g_budget);
+        std::printf("     (%u frames loaded: up to %u pieces in a band, %u in a frame, widest piece %u cells)\n", g_statRuns, g_statBand, g_statFrame, g_statWidest);
             if (!ok && bi == 0) failures++;
         }
         g_budget = ZPL_BAND_BUDGET;
     }
 
+    if (!satOnly) {
     {   // sprite priority: behind BG0, between the layers, above both, against the per-pixel reference. BG0 gets the see-through tiles first, and L0FLAGS = T
         // (g_l0t) makes them see-through: only then does a sprite behind BG0 show at all (with BG0 opaque it must vanish, which the reference checks too)
         for (int c = 0; c < 64 * 64; c++) scene.map[0][c][1] = static_cast<uint16_t>((scene.map[0][c][1] & ~3) | (rng() % 4));
@@ -567,36 +675,77 @@ int main(int argc, char** argv) {
             w16(ppu, 0x0364, 0);
         }
         // saturated bands with the pieces spread over the three priorities: the extra passes must not make a band late
-        std::printf("== saturation with the pieces spread over the three priorities, BG0 transparent, fine scroll on both layers\n");
+        std::printf("== saturation with the pieces spread over the three priorities, BG0 transparent, fine scroll on both layers\n"); g_statBand = g_statFrame = g_statWidest = g_statRuns = 0;
         g_l0t = true;
         clearWindow(scene); loadWindow(sys, scene);
         static const int scrolls[][4] = {{3, 3, 5, 6}, {0, 0, 0, 0}, {1, 7, 2, 4}, {7, 1, 6, 2}, {5, 5, 0, 3}};
-        const int variants[][3] = {{2, 4, 0}, {4, 2, 0}, {8, 1, 5}, {4, 4, 0}, {6, 4, 3}, {16, 4, 3}, {16, 1, 7}, {15, 16, 2}, {15, 32, 0}, {15, 32, 0}, {15, 32, 5}};
+        const int variants[][3] = {{2, 4, 0}, {4, 2, 0}, {8, 1, 5}, {4, 4, 0}, {6, 4, 3}, {16, 4, 3}, {16, 1, 7}, {15, 16, 2}, {15, 32, 0}, {15, 32, 0}, {15, 32, 5}, {15, 64, 3}, {15, 128, 0}, {15, 200, 7}};
         int lateRuns = 0;
-        for (const auto& sc : scrolls) for (const auto& v : variants) {
-            scene.sprites.clear(); scene.cells.clear();
-            for (int c = 0; c < 4; c++) { scene.cells.push_back(static_cast<uint16_t>(c + 1)); scene.cells.push_back(static_cast<uint16_t>((c % 4) | 0x1000)); }
-            for (int band = 0; band < 32; band++) for (int k = 0; k < v[0]; k++) {
-                static const unsigned short prio[3] = {0, ZPL_SPR_PRIO_MID, ZPL_SPR_PRIO_BACK};
-                ZPL_Sprite sp;
-                sp.w = static_cast<unsigned short>(v[1]); sp.h = 1;
-                sp.x = v[1] >= 16 ? static_cast<short>(k % 8) : static_cast<short>((k * (256 / v[0] - 4)) % 224);   // the very wide ones start at the left edge so every cell is on screen sp.y = static_cast<short>(8 * band + v[2]);
-                sp.flags = prio[k % 3]; sp.cells = ZPL_SPRCELLS;
-                scene.sprites.push_back(sp);
-            }
+        for (const auto& sc : scrolls) for (const auto& v : variants) for (int place = 0; place < 2; place++) {
+            placeSaturation(scene, v, place, true);
             const unsigned dropped = loadSprites(sys, scene);
             setControl(ppu, sc, 1);
             for (int f = 0; f < 4; f++) sys.runCycles(System::CYCLES_PER_FRAME);
             w16(ppu, 0x0364, 0);
             for (int f = 0; f < 4; f++) sys.runCycles(System::CYCLES_PER_FRAME);
             const int status = ppu.readMemory(0x0364);
-            if (status & 3) std::printf("  LATE: %2d sprites of %d tiles per band at +%d, scroll %d,%d,%d,%d: %u pieces dropped; bits %d\n", v[0], v[1], v[2], sc[0], sc[1], sc[2], sc[3], dropped, status & 3);
+            if (status & 3) std::printf("  LATE: %2d sprites of %d tiles per band at +%d, scroll %d,%d,%d,%d, run at the %s: %u pieces dropped; bits %d\n", v[0], v[1], v[2], sc[0], sc[1], sc[2], sc[3], place ? "bottom" : "top", dropped, status & 3);
             lateRuns += status & 3 ? 1 : 0;
             w16(ppu, 0x0364, 0);
         }
         std::printf("  %s: saturated bands with mixed priorities never go late\n", lateRuns == 0 ? "ok  " : "FAIL");
+        std::printf("     (%u frames loaded: up to %u pieces in a band, %u in a frame, widest piece %u cells)\n", g_statRuns, g_statBand, g_statFrame, g_statWidest);
         if (lateRuns) failures++;
         g_l0t = false;
+    }
+    }
+
+
+    if (!satOnly) {
+    {   // raster layers: each layer plain, per-line X or per-column Y, against the per-pixel reference, alone and under sprites of every priority and a window.
+        // The tables are random (0..511 everywhere), the worst case for the clip and the wrap; a per-line table of 256 words and a per-column one of 33.
+        std::printf("== raster layers: per-line X and per-column Y on each layer, against the per-pixel reference\n");
+        struct RCase { const char* name; int m0, m1; };
+        const RCase rcases[] = {{"BG0 per-line X", 1, 0}, {"BG1 per-line X", 0, 1}, {"BG0 per-column Y", 2, 0}, {"BG1 per-column Y", 0, 2},
+                                {"both per-line X", 1, 1}, {"both per-column Y", 2, 2}, {"BG0 X, BG1 Y", 1, 2}, {"BG0 Y, BG1 X", 2, 1}};
+        static const int rscrolls[][4] = {{3, 3, 5, 6}, {0, 0, 0, 0}, {457, 301, 130, 509}, {19, 1, 250, 7}};
+        const char* extraNames[] = {"layers alone", "with sprites of every priority", "with a window over glass"};
+        for (int c = 0; c < 64 * 64; c += 3) {   // holes in BG1 (a third of its cells): BG0 shows through them, so a wrong BG0 is seen and not just hidden behind an opaque BG1
+            scene.map[1][c][0] = static_cast<uint16_t>((scene.map[1][c][0] & 0xFF00) | 63);
+            scene.map[1][c][1] = 0x1000 | 3 | 0x04;
+        }
+        loadScene(sys, scene);
+        int rbad = 0, rruns = 0;
+        for (const RCase& rc : rcases) for (int extra = 0; extra < 3; extra++) for (const auto& sc : rscrolls) {
+            g_mode[0] = rc.m0; g_mode[1] = rc.m1; randomTables(rng);
+            g_l0t = extra == 1;
+            unsigned dropped = 0, wdropped = 0;
+            clearWindow(scene);
+            for (int tries = 0; tries < 60; tries++) {   // the reference draws everything, so judge scenes the budget admits whole
+                if (extra == 2) buildWindowScene(scene, rng, 8);
+                wdropped = loadWindow(sys, scene);
+                if (extra == 1) addSprites(scene, rng, 20, 60, true); else if (extra == 2) addSprites(scene, rng, 6, 20); else addSprites(scene, rng, 0, 0);
+                dropped = loadSprites(sys, scene);
+                if (dropped == 0 && wdropped == 0) break;
+                clearWindow(scene);
+            }
+            setControl(ppu, sc, extra != 0);
+            for (int f = 0; f < 2; f++) sys.runCycles(System::CYCLES_PER_FRAME);
+            w16(ppu, 0x0364, 0);
+            int status = 0;
+            const int bad = runCase(sys, scene, sc, 3, verbose, &status);
+            rruns++;
+            if (bad || (status & 3) || dropped || wdropped) {
+                rbad++;
+                std::printf("  FAIL: %s, %s, scroll %d,%d,%d,%d: %d wrong pixels; late/overflow bits %d; %u pieces and %u box-bands dropped\n", rc.name, extraNames[extra], sc[0], sc[1], sc[2], sc[3], bad, status & 3, dropped, wdropped);
+            }
+            w16(ppu, 0x0364, 0);
+        }
+        std::printf("  %s: %d raster cases (%d with sprites, %d with a window), %d failed\n", rbad == 0 ? "ok  " : "FAIL", rruns, rruns / 3, rruns / 3, rbad);
+        if (rbad) failures++;
+        g_mode[0] = g_mode[1] = 0; g_l0t = false;
+        clearWindow(scene); loadWindow(sys, scene);
+    }
     }
 
     if (std::getenv("LAYERS_SWEEP")) {
