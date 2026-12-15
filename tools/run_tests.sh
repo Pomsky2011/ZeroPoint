@@ -42,7 +42,7 @@ WITHPPU="$BOOT/tests/handoff/build/withppu.zpb"
 if [ "$MODE" = quick ] || [ "$MODE" = all ]; then
     echo "== unit tests"
     for n in test_cpu test_ppu test_dma test_apu_clock test_mmp test_line_blit test_blit_order test_tile_attrs test_tiledraw_clip \
-             test_tile_lut test_tile_rowclip test_row_queue test_queue_timing test_frame_pacer test_stream test_serial test_diag_rom \
+             test_tile_lut test_tile_rowclip test_row_queue test_ppu_math test_queue_timing test_frame_pacer test_stream test_serial test_diag_rom \
              test_boot_rom test_white_fill test_cart_save; do
         t "$n" "$BIN/$n"
     done

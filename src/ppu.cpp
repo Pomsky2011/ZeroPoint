@@ -1,4 +1,5 @@
 #include "ppu.h"
+#include "boot_hle.h"
 #include "display.h"
 #include <algorithm>
 #include <cassert>
@@ -828,6 +829,9 @@ uint8_t PPU::handleMemoryRead(uint16_t address) const {
         return (address == 0x00E0) ? (sl & 0xFF) : ((sl >> 8) & 0xFF);
     }
 
+    // Math port (rev 15, opt-in): the results are computed from the operands in memory
+    if (mathPort && address >= MATH_A && address <= MATH_END) return mathPortByte(address);
+
     // VOC registers: 0x00F0-0x00FF
     if (address >= 0x00F0 && address <= 0x00FF) {
         return handleVOCRead(address);
@@ -932,16 +936,33 @@ void PPU::handleMemoryWrite(uint16_t address, uint8_t value) {
     // Tile-row queue: $0360 launches, a write to $0364/$0365 clears the sticky bits, $0362 bit 0 is write-ahead mode.
     if (address == TQ_GO) startRowCommand();
     if (address == TQ_STATUS || address == TQ_STATUS + 1) { tqLate = false; tqOverflow = false; }
-    if (address == TQ_MODE) writeAhead = (value & 1) != 0;
+    if (address == TQ_MODE) { writeAhead = (value & TQ_MODE_WRITE_AHEAD) != 0; mathPort = (value & TQ_MODE_MATH) != 0; }
 }
 
 void PPU::resetQueue() {
     tqHead = tqCount = tqPending = 0;
     tqAt = 0;
     tqHeld = false;
-    tqLate = tqOverflow = writeAhead = false;
+    tqLate = tqOverflow = writeAhead = mathPort = false;
     for (auto& c : tqRing) c = RowCmd();
     refreshEvent();
+}
+
+uint8_t PPU::mathPortByte(uint16_t address) const {
+    // A, B and ANGLE are plain words in memory (a write stored them); the five results are computed from them on every read.
+    const uint16_t word = static_cast<uint16_t>(address & ~1u);
+    const uint16_t a = memory[MATH_A] | (memory[MATH_A + 1] << 8);
+    const uint16_t b = memory[MATH_B] | (memory[MATH_B + 1] << 8);
+    uint16_t v;
+    switch (word) {
+        case MATH_LO:   v = static_cast<uint16_t>(static_cast<uint32_t>(a) * b); break;
+        case MATH_HI_U: v = static_cast<uint16_t>((static_cast<uint32_t>(a) * b) >> 16); break;
+        case MATH_HI_S: v = static_cast<uint16_t>(static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(a)) * static_cast<int32_t>(static_cast<int16_t>(b))) >> 16); break;
+        case MATH_SIN:  v = BootHLE::sinQ15(static_cast<uint16_t>(memory[MATH_ANGLE] | (memory[MATH_ANGLE + 1] << 8))); break;
+        case MATH_COS:  v = BootHLE::cosQ15(static_cast<uint16_t>(memory[MATH_ANGLE] | (memory[MATH_ANGLE + 1] << 8))); break;
+        default: return memory[address];
+    }
+    return static_cast<uint8_t>((address & 1) ? (v >> 8) : (v & 0xFF));
 }
 
 uint8_t PPU::framebufferByte(uint16_t address) const {
@@ -1790,6 +1811,7 @@ uint64_t PPU::stateHash() const {
     h = fnvv(h, tqPending); h = fnvv(h, tqCount);
     h = fnvv(h, static_cast<uint32_t>(tqPending != 0 && !tqHeld && tqAt > clk + 1 ? tqAt - clk - 1 : 0));   // the cooldown still to run
     h = fnvv(h, tqLate); h = fnvv(h, tqOverflow); h = fnvv(h, writeAhead);
+    if (mathPort) h = fnvv(h, 0x4D415448u);   // only when on: a machine that never turns it on hashes as it did before rev 15
     for (uint32_t i = 0; i < tqCount; i++) {
         const RowCmd& c = tqRing[(tqHead + i) % TQ_CAPACITY];
         h = fnvv(h, c.src); h = fnvv(h, c.count); h = fnvv(h, c.x); h = fnvv(h, c.flags); h = fnvv(h, c.next);

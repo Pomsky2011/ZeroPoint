@@ -364,6 +364,11 @@ private:
     static constexpr uint16_t TQ_F_CLIP = 0x01, TQ_F_FLIPX = 0x02, TQ_F_FLIPY = 0x04, TQ_F_WRAP = 0x08,
                               TQ_F_TRANSPARENT = 0x40;   // bits 4-5: tile mode
     static constexpr uint8_t TQ_STATUS_LATE = 0x01, TQ_STATUS_OVERFLOW = 0x02;
+    // PPU math port (rev 15; opt-in: $0362 bit 1, off = plain memory as on rev 13). Words at $0220-$022F: write A, B and ANGLE, read the results.
+    // The operands are ordinary PPU memory, so the results are pure functions of memory and the port has no state of its own (docs/ppu.md "Math port").
+    static constexpr uint16_t MATH_A = 0x0220, MATH_B = 0x0222, MATH_LO = 0x0224, MATH_HI_S = 0x0226, MATH_HI_U = 0x0228,
+                              MATH_ANGLE = 0x022A, MATH_SIN = 0x022C, MATH_COS = 0x022E, MATH_END = 0x022F;
+    static constexpr uint8_t TQ_MODE_WRITE_AHEAD = 0x01, TQ_MODE_MATH = 0x02;
     static constexpr uint32_t TQ_CAPACITY = 128;          // cells pending across all queued rows
     static constexpr uint32_t TQ_DISPATCH_CYCLES = 8;     // hardware cost of reading a cell and dispatching it
     struct RowCmd {
@@ -392,6 +397,8 @@ private:
     int64_t tqHeldRow = 0;
     bool tqLate = false, tqOverflow = false;              // sticky status bits ($0364)
     bool writeAhead = false;                              // $0362 bit 0: the $C000-$FFFF windows read open bus
+    bool mathPort = false;                                // $0362 bit 1: the math port at $0220-$022F is live
+    uint8_t mathPortByte(uint16_t address) const;         // one byte of a result word (or, for A / B / ANGLE, what was written)
     void resetQueue();
     void startRowCommand();                               // the $035E write
     void stepQueueEngine();                               // the head cell, at cycle `clk`: hold it or dispatch it onto a free tile channel

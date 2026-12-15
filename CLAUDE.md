@@ -4,7 +4,7 @@ Fantasy console with custom PPU (graphics), APU (audio), and DEF88186 CPU.
 
 ## Status: emulator + Boot ROM done (retail and dev images); only ZPdevtools work and release engineering remain
 
-**All new revisions must be backwards compatible with revision 13** (`System::CORE_REVISION`, now 14: rev 14 added cartridge save RAM, which a ROM without it never sees). Rev 13 deliberately broke
+**All new revisions must be backwards compatible with revision 13** (`System::CORE_REVISION`, now 15: rev 14 added cartridge save RAM, rev 15 the opt-in PPU math port; a ROM that uses neither never sees them). Rev 13 deliberately broke
 everything before it (a line is 4343 cycles, was 340: `docs/display.md`); ROMs, movies and goldens that run on rev 13 must keep running identically.
 Don't change emulation behavior; if a change truly can't avoid it, ask first. Run `tools/run_tests.sh` (all suites, ~7 min).
 
@@ -44,6 +44,7 @@ Don't change emulation behavior; if a change truly can't avoid it, ask first. Ru
   inside a stretch, so an instruction always sees them as they are on its own cycle with nothing to settle first. A cell held on its rows (`tqHeld`) is
   released when the display moves (`revalidateHold`, each call) or on a render-mode change (`releaseHold()`: call it from any new path that changes the window).
   Tests: `bin/test_queue_timing` (exact dispatch/retire cycles, incl. the tie where a blit would finish with an older overlapping one), `bin/fuzz_queue`.
+- **PPU math port** (rev 15, `$0220-$022F`, opt-in with `$0362` bit 1; off = plain memory): write A, B, ANGLE; read the 32-bit product (low word, signed and unsigned high words) and sin/cos (Q1.15, the Boot ROM's `COP #$F0/$F1` function). Combinational, no state besides the bit. `docs/ppu.md` "Math port", test `bin/test_ppu_math`.
 - **Layers + sprites microcode** (`ZPdevtools/ucode/layers`, `docs/ppu/layers.md`): two scrolling 64x64 BG layers, per-band sprite lists (3 priorities: behind BG0 / between / above; `docs/ppu/layers.md`) and
   one standstill window layer above all (textbox/HUD spans; solid ones cull the BG under them), and per-layer raster modes (per-scanline X scroll or per-column Y displacement from a table in the frame block) on that queue; `bin/test_layers <layers.bin>` checks whole frames against a reference and that no band goes late, even saturated.
   Demo cart: `ZPdevtools/ucode/layers/demo/build_demo.py` -> `build/demo.zpb`, run with `zeropoint_sdl` (or `dump_splash none <cart> ...` headless).

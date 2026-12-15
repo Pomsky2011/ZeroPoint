@@ -323,6 +323,35 @@ compare, and nothing needs to be settled before an instruction touches a blit ch
 checked by `bin/test_queue_timing`; stepped-vs-batched identity by `bin/fuzz_queue` and `bin/test_row_queue`. Emulation is
 unchanged by this scheduling (it replaced a per-cycle one bit for bit: same `stateHash()`, same goldens).
 
+### Math port (rev 15)
+
+The PPU has `MUL` (the low 16 bits of a product), no shifts and no signed arithmetic, so a fixed-point multiply (which needs the *high* half) and a
+sine cost a table or a long `INTDIV` dance. The math port is eight words of PPU memory that compute them. It is **opt-in**: write `$0362` bit 1 (the
+mode word that bit 0 turns write-ahead mode on in); off, which is the default and what a reset or a program load restores, `$0220-$022F` are
+plain memory, exactly as on rev 13, so nothing recorded on 13 or 14 changes.
+
+| Address | | Meaning |
+|---------|-|---------|
+| `$0220` | write | operand A |
+| `$0222` | write | operand B |
+| `$0224` | read | the low 16 bits of A x B (the same signed or unsigned) |
+| `$0226` | read | the high 16 bits of A x B, both read as signed 16 bit |
+| `$0228` | read | the high 16 bits of A x B, both read as unsigned |
+| `$022A` | write | ANGLE: a 16 bit binary angle, 65536 = one turn, 0 = +x, `$4000` = +y |
+| `$022C` | read | sin(ANGLE), signed Q1.15 (`$7FFF` ~ +1.0; -1.0 is `$8001`, never `$8000`) |
+| `$022E` | read | cos(ANGLE), the same format |
+
+A, B and ANGLE are ordinary words (a write stores them, a read gives them back); the five results are computed from them on every read, so there is nothing to wait for
+and no state besides the enable bit. A read is a `MOV` (3 cycles) and a write a `MOVDP` (3): the whole sequence "A, B in, product out" is `SETDP`,
+`MOVDP`, `SETDP`, `MOVDP`, `SETDP`, `MOV` = 13 cycles, against a 4 cycle `MUL` that can only give the low half.
+
+The two high words give any fixed-point shift with one instruction: a Q8.8 x Q8.8 product is `BUILD` of the low byte of `$0226` and the high byte of
+`$0224`; a Q1.15 x Q1.15 product is (high word << 1) | (low word >> 15). sin and cos are the Boot ROM's own functions (`COP #$F0` / `#$F1`, `BootHLE::sinQ15`): the
+same angle gives the same answer on the CPU and the PPU. Writes to the result addresses are stored but never read back.
+
+The port is not a PPU "peripheral" with timing: it is combinational, so a program that polls it sees the result on the very next read. The CPU window reads it
+too (`$B0:0220-022F`), which the idle-poll skip treats as a port (not skippable). Test: `bin/test_ppu_math`.
+
 ### GBLS - Get Blank Status
 
 Returns blank status in specified register:
