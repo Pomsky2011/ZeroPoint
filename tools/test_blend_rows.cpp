@@ -114,6 +114,48 @@ static void run(const Case& c, bool reference, std::vector<uint8_t>& window, uin
     displayHash = display.stateHash();
 }
 
+// The line blitter (PPU::executeLineBlit) has a table-driven path for long runs in RGBA16; the reference is the
+// per-pixel loop. A run of random palette indices at a random place over a random background, both ways.
+static int lineCases(int cases) {
+    int bad = 0, changed = 0;
+    for (int n = 0; n < cases; n++) {
+        const int x = static_cast<int>(rnd() % 300) - 24, y = static_cast<int>(rnd() % 22) - 3;
+        const int count = 1 + static_cast<int>(rnd() % (rnd() % 3 == 0 ? 20 : 256));
+        uint16_t pal[16];
+        for (uint16_t& p : pal) p = color(rnd() % 4 == 0);
+        uint8_t src[128];
+        for (uint8_t& b : src) b = static_cast<uint8_t>(rnd());
+        std::vector<uint8_t> bg(0x2000);
+        for (uint8_t& b : bg) b = static_cast<uint8_t>(rnd());
+        std::vector<uint8_t> out[2];
+        for (int ref = 0; ref < 2; ref++) {
+            Display display;
+            display.setRenderMode(RenderMode::RGBA16);
+            PPU ppu;
+            ppu.setDisplay(&display);
+            ppu.setReferenceBlits(ref != 0);
+            for (int i = 0; i < 16; i++) put16(ppu, 0x9000 + 2 * i, pal[i]);
+            for (int i = 0; i < 128; i++) ppu.writeMemory(0x2000 + i, src[i]);
+            const uint8_t prog[] = {0xF2, 0x04, 0xF5, 0x00, 0xF7, 0x00};
+            ppu.loadMicrocode(prog, sizeof prog);
+            ppu.start();
+            ppu.setExecutionPointer(0);
+            ppu.setRegister(1, 0x9000);
+            ppu.setRegister(62, 4);
+            for (int i = 0; i < 200; i++) ppu.tick();
+            std::memcpy(display.getFramebuffer16(), bg.data(), bg.size());
+            put16(ppu, 0x0340, 0x2000); put16(ppu, 0x0342, static_cast<uint16_t>(x)); put16(ppu, 0x0344, static_cast<uint16_t>(y)); put16(ppu, 0x0346, static_cast<uint16_t>(count));
+            ppu.writeMemory(0x0348, 1);
+            for (int i = 0; i < 400; i++) ppu.tick();
+            out[ref].assign(reinterpret_cast<const uint8_t*>(display.getFramebuffer16()), reinterpret_cast<const uint8_t*>(display.getFramebuffer16()) + 0x2000);
+        }
+        if (out[1] != bg) changed++;
+        if (out[0] != out[1] && bad++ < 5) std::printf("LINE MISMATCH case %d: x %d y %d count %d\n", n, x, y, count);
+    }
+    std::printf("%d line-blit cases, %d drew something, %d mismatched\n", cases, changed, bad);
+    return bad;
+}
+
 int main(int argc, char** argv) {
     const int cases = argc > 1 ? std::atoi(argv[1]) : 4000;
     int bad = 0, changed = 0;
@@ -135,6 +177,7 @@ int main(int argc, char** argv) {
         }
     }
     std::printf("%d cases, %d changed the framebuffer, %d mismatched\n", cases, changed, bad);
+    bad += lineCases(cases / 2);
     std::printf(bad ? "FAILED\n" : "all ok\n");
     return bad ? 1 : 0;
 }

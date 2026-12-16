@@ -1110,6 +1110,20 @@ void PPU::executeLineBlit(const BlitChannel& ch) {
     const int count = ch.lineCount;
     const bool mode16 = display->getRenderMode() == RenderMode::RGBA16;
     uint8_t* span = display->rowSpan(x0, y, count);
+    if (span != nullptr && mode16 && count >= 16 && !referenceBlits) {
+        // A long run inside the scanline in RGBA16 (the usual one): convert the 16 palette entries once, then a run is
+        // table lookups, two pixels to each byte read. The same stores, in the same order, as the loop below.
+        uint16_t c16[16];
+        uint8_t opq[16];
+        for (int k = 0; k < 16; k++) { c16[k] = Display::color32To16(palette16Expanded[k]); opq[k] = (palette16Expanded[k] & 0xFF) != 0; }
+        for (int i = 0; i < count; i += 2) {
+            const uint8_t pair = memory[static_cast<uint16_t>(ch.lineSrc + (i >> 1))];
+            const unsigned hi = pair >> 4, lo = pair & 0x0F;
+            if (opq[hi]) { span[2 * i] = c16[hi] & 0xFF; span[2 * i + 1] = c16[hi] >> 8; }
+            if (i + 1 < count && opq[lo]) { span[2 * i + 2] = c16[lo] & 0xFF; span[2 * i + 3] = c16[lo] >> 8; }
+        }
+        return;
+    }
     for (int i = 0; i < count; i++) {
         const uint8_t pair = memory[static_cast<uint16_t>(ch.lineSrc + (i >> 1))];
         const uint32_t color = palette16Expanded[(i & 1) ? (pair & 0x0F) : (pair >> 4)];
@@ -1705,9 +1719,17 @@ void PPU::executeBlit(const BlitChannel& channel) {
         // The translucency-applied palette. Built here and not from tileLut/tileLut256: those caches keep their own
         // bookkeeping (warm-up counts), which a blit that never used them must not move.
         uint32_t tc[256];
-        const int entries = is4bpp ? 16 : 256;
-        for (int i = 0; i < entries; i++) tc[i] = applyTranslucency(is4bpp ? palette16Expanded[i] : palette256[i], channel.tileId);
         const uint8_t* tile = tileStorage[channel.tileBank][channel.tileId].data();
+        if (is4bpp) {
+            for (int i = 0; i < 16; i++) tc[i] = applyTranslucency(palette16Expanded[i], channel.tileId);
+        } else {   // only the colors this tile has: 64 pixels at most, of 256 entries
+            bool seen[256] = {};
+            for (int i = 0; i < 64; i++) {
+                if (seen[tile[i]]) continue;
+                seen[tile[i]] = true;
+                tc[tile[i]] = applyTranslucency(palette256[tile[i]], channel.tileId);
+            }
+        }
         const uint8_t alpha = channel.translucency[channel.tileId & 0x03];
         if (is4bpp) blendRows16For<true>(channel.blendMode, display, tile, tc, alpha, transparent, hflip, vflip, x, y, t0, t1, c0, c1);
         else blendRows16For<false>(channel.blendMode, display, tile, tc, alpha, transparent, hflip, vflip, x, y, t0, t1, c0, c1);
