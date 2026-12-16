@@ -235,13 +235,18 @@ jobs:
       # The Intel image ships its own Python, so Homebrew's `brew link` of the python@3.x that qt pulls in fails on bin/idle3.x
       # and fails the whole install. Let it fail once, force-link the Pythons, run the install again (it carries on from where
       # it stopped) and then check that everything we build against is really there.
+      # Homebrew's parallel dependency installs also race to create /usr/local/var/homebrew/locks (Errno::EEXIST, a Tier 3
+      # configuration problem): make the directory first, and give the install up to three goes.
       run: |
         pkgs="sdl2 qt vulkan-headers vulkan-loader molten-vk cmake"
-        if ! brew install $pkgs; then
+        mkdir -p /usr/local/var/homebrew/locks
+        for attempt in 1 2 3; do
+          brew install $pkgs && break
           for f in $(brew list --formula | grep '^python@' || true); do brew link --overwrite "$f" || true; done
-          brew install $pkgs
-          brew link --overwrite $pkgs || true
-        fi
+          mkdir -p /usr/local/var/homebrew/locks
+          [ "$attempt" = 3 ] && echo "brew install still failing after 3 attempts"
+        done
+        brew link --overwrite $pkgs || true
         for f in $pkgs; do brew list --versions "$f" > /dev/null || { echo "missing $f"; exit 1; }; done
 
     - name: Configure CMake
