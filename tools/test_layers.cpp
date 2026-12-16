@@ -20,6 +20,7 @@ struct Scene {
     uint8_t tiles[4][64][64];
     uint16_t map[2][64 * 64][2];   // word0 = tile (low byte; the high byte is junk on purpose), word1 = bank|attrs|$1000
     std::vector<ZPL_Sprite> sprites;
+    std::vector<ZPL_Glyph> glyphs;   // proportional text: one cell each at a pixel x on a band, drawn after the sprites above both layers and before the window
     std::vector<uint16_t> cells;   // sprite cells, 2 words each, at ZPL_SPRCELLS
     std::vector<ZPL_Box> boxes;    // the window layer's boxes, their cells (2 words each) in the pool at ZPL_WINCELLS, and the glass fill cell
     std::vector<uint16_t> wcells;
@@ -113,6 +114,29 @@ static void addWideSprites(Scene& s, std::mt19937& rng, int count) {
         sp.flags = static_cast<unsigned short>((rng() & 1 ? ZPL_SPR_HFLIP : 0) | (rng() & 1 ? ZPL_SPR_VFLIP : 0));
         sp.cells = ZPL_SPRCELLS;
         s.sprites.push_back(sp);
+    }
+}
+
+// proportional text: `perRow` glyphs on each of the bands in `rows`, left to right with a random advance (4-5 pixels when a row must hold the full ZPL_TEXT_MAX on the screen, wider otherwise, and
+// a start that may hang off the left edge), random cells: any of the first 64 tiles with a junk high byte, any bank, random flips, and T half the time (the queue flag makes them transparent anyway)
+static void addText(Scene& s, std::mt19937& rng, const std::vector<int>& rows, int perRow) {
+    s.glyphs.clear();
+    for (int row : rows) {
+        const bool full = perRow >= static_cast<int>(ZPL_TEXT_MAX);
+        int x = full ? static_cast<int>(rng() % 9) : static_cast<int>(rng() % 40) - 12;
+        for (int i = 0; i < perRow; i++) {
+            ZPL_Glyph g;
+            g.x = static_cast<short>(x);
+            g.row = static_cast<unsigned short>(row);
+            g.tile = static_cast<uint16_t>((rng() & 0xFF00) | (rng() % 64));
+            uint16_t attr = static_cast<uint16_t>((rng() % 4) | 0x1000);
+            if (rng() & 1) attr |= 0x08;
+            if (rng() & 1) attr |= 0x10;
+            if (rng() & 1) attr |= 0x04;
+            g.attr = attr;
+            s.glyphs.push_back(g);
+            x += full ? 4 + static_cast<int>(rng() % 2) : 4 + static_cast<int>(rng() % 6);
+        }
     }
 }
 
@@ -235,7 +259,25 @@ static void drawSprites(const Scene& s, std::vector<uint16_t>& frame, unsigned p
     }
 }
 
-// z-order, bottom to top: sprites behind BG0, BG0, sprites between, BG1, sprites above, the window layer
+// the text glyphs: each an 8x8 cell at (x, 8 row), drawn transparent like a sprite piece (the queue flag T). The builder leaves out glyphs wholly off the screen and takes at
+// most ZPL_TEXT_MAX a band, so the reference does the same (a scene is judged whole: the generators never ask for more).
+static void drawText(const Scene& s, std::vector<uint16_t>& frame) {
+    unsigned perBand[ZPL_BANDS] = {0};
+    for (const ZPL_Glyph& g : s.glyphs) {
+        if (g.row >= ZPL_BANDS || g.x <= -8 || g.x >= 256) continue;
+        if (perBand[g.row]++ >= ZPL_TEXT_MAX) continue;
+        const uint16_t w1 = static_cast<uint16_t>(g.attr | 0x04);
+        for (int py = 0; py < 8; py++) for (int px = 0; px < 8; px++) {
+            const int sx = g.x + px, sy = 8 * g.row + py;
+            if (sx < 0 || sx >= 256) continue;
+            bool t;
+            const uint16_t color = static_cast<uint16_t>(tilePixel(s, g.tile, w1, px, py, &t));
+            if (!t) frame[sy * 256 + sx] = color;
+        }
+    }
+}
+
+// z-order, bottom to top: sprites behind BG0, BG0, sprites between, BG1, sprites above, the text, the window layer
 static std::vector<uint16_t> reference(const Scene& s, const int sc[4]) {
     std::vector<uint16_t> frame(256 * 256, 0);
     drawSprites(s, frame, 2);
@@ -243,6 +285,7 @@ static std::vector<uint16_t> reference(const Scene& s, const int sc[4]) {
     drawSprites(s, frame, 1);
     drawLayer(s, frame, 1, sc);
     drawSprites(s, frame, 0);
+    drawText(s, frame);
     drawWindow(s, frame);
     return frame;
 }
@@ -293,6 +336,7 @@ static unsigned loadWindow(System& sys, Scene& s) {
 
 // what the saturation runs actually put in a frame (printed with their verdict: a pass means nothing if the bands were empty)
 static unsigned g_statBand = 0, g_statFrame = 0, g_statWidest = 0, g_statRuns = 0;
+static int g_textOver = 0, g_textOverBand = 0;   // a test of the PPU's clamp: that many records past ZPL_TEXT_MAX in one band (see loadSprites)
 
 static unsigned loadSprites(System& sys, Scene& s) {
     PPU& ppu = sys.getPPU();
@@ -315,8 +359,18 @@ static unsigned loadSprites(System& sys, Scene& s) {
     }
     g_statFrame = std::max(g_statFrame, framePieces);
     g_statRuns++;
+    static unsigned char text[ZPL_BANDS][ZPL_TEXT_STRIDE];
+    zpl_build_text(s.glyphs.data(), static_cast<unsigned>(s.glyphs.size()), text);
+    if (g_textOver > 0) {   // a count above what the PPU takes (the builder never makes one): ZPL_TEXT_MAX + g_textOver records in one band, the extras junk that must not be drawn
+        unsigned char* t = text[g_textOverBand];
+        const unsigned c = t[0] | (t[1] << 8);
+        if (c == ZPL_TEXT_MAX && g_textOver <= ZPL_TEXT_SLACK) {
+            for (unsigned k = 0; k < static_cast<unsigned>(g_textOver) * ZPL_TEXT_REC_BYTES; k++) t[2 + c * ZPL_TEXT_REC_BYTES + k] = static_cast<unsigned char>(0x5A + k);
+            zpl_put16(t, c + g_textOver);
+        }
+    }
     static unsigned char stream[4096];
-    const unsigned n = zpl_pack_stream(lists, stream, sizeof stream - ZPL_STREAM_OFF - tabBytes());   // the raster tables take the end of the block   // the PPU reads the packed stream after the scroll words
+    const unsigned n = zpl_pack_stream_text(lists, text, stream, sizeof stream - ZPL_STREAM_OFF - tabBytes());   // the raster tables take the end of the block   // the PPU reads the packed stream after the scroll words
     if (n == 0) { std::fprintf(stderr, "sprite stream does not fit\n"); std::exit(1); }
     for (unsigned k = 0; k < n; k++) ppu.writeMemory(static_cast<uint16_t>(g_nextBase + ZPL_STREAM_OFF + k), stream[k]);
     return dropped;
@@ -448,6 +502,7 @@ int main(int argc, char** argv) {
         std::fclose(f);
     } else { std::fprintf(stderr, "cannot read %s\n", argv[1]); return 1; }
     const bool verbose = std::getenv("LAYERS_VERBOSE") != nullptr;
+    const bool textOnly = std::getenv("LAYERS_TEXTONLY") != nullptr;   // only the proportional text cases and their saturation
     const bool satOnly = std::getenv("LAYERS_SATONLY") != nullptr;   // only the shipped-budget saturation: for the --pad builds, whose code overruns the window tables
 
     std::mt19937 rng(seed);
@@ -478,7 +533,7 @@ int main(int argc, char** argv) {
         {"wide sprites, mostly off-screen, wrapping scroll",  {457, 301, 130, 509},  1, 6, 0, true},
         {"wide sprites, many",                                {3, 3, 5, 6},          1, 12, 0, true},
     };
-    if (!satOnly) {
+    if (!satOnly && !textOnly) {
     for (const Case& c : cases) {
         unsigned dropped = 0;
         clearWindow(scene); loadWindow(sys, scene);
@@ -502,7 +557,7 @@ int main(int argc, char** argv) {
     }
     }
 
-    if (!satOnly) {
+    if (!satOnly && !textOnly) {
     {   // the window layer: boxes of each kind over every scroll, with and without sprites (which it covers), against the per-pixel reference
         struct WinCase { const char* name; int sc[4]; int scene; int sprites; int sprBudget; unsigned long budget; };
         const WinCase wcases[] = {
@@ -548,10 +603,130 @@ int main(int argc, char** argv) {
     }
     }
 
+    if (!satOnly) {   // proportional text (docs/ppu/layers.md "Text"): glyph records after the band's sprites, before the window, against the per-pixel reference
+        struct TextCase { const char* name; int sc[4]; int sprites; int rows; int perRow; bool window; int over; };
+        const TextCase tcases[] = {
+            {"text: three rows of 24 glyphs, aligned scroll",          {0, 0, 0, 0},         0, 3, 24, false, 0},
+            {"text: six rows of 48 glyphs (the full band), fine scroll", {3, 3, 5, 6},       0, 6, 48, false, 0},
+            {"text: glyphs hanging off the left and right edges",      {3, 3, 5, 6},         0, 5, 40, false, 0},
+            {"text: rows among sprites of every priority",             {3, 3, 5, 6},         1, 5, 32, false, 0},
+            {"text: rows under a window",                              {3, 3, 5, 6},         0, 5, 32, true, 0},
+            {"text: sprites and a window, wrapping scroll",            {457, 301, 130, 509}, 1, 6, 40, true, 0},
+            {"text: a count above the PPU's clamp is cut, the stream stays in step", {0, 0, 0, 0}, 1, 4, 48, false, 3},
+        };
+        for (const TextCase& c : tcases) {
+            unsigned wdropped = 0, dropped = 0;
+            std::vector<int> rows;
+            for (int tries = 0; tries < 60; tries++) {
+                g_budget = ZPL_BAND_BUDGET;
+                clearWindow(scene);
+                if (c.window) buildWindowScene(scene, rng, 3);
+                wdropped = loadWindow(sys, scene);
+                addSprites(scene, rng, c.sprites ? 20 : 0, 40, true);
+                rows.clear();
+                while (static_cast<int>(rows.size()) < c.rows) { const int r = static_cast<int>(rng() % ZPL_BANDS); if (std::find(rows.begin(), rows.end(), r) == rows.end()) rows.push_back(r); }
+                addText(scene, rng, rows, c.perRow);
+                g_textOver = c.over; g_textOverBand = rows[0];
+                dropped = loadSprites(sys, scene);
+                if (wdropped == 0 && dropped == 0) break;
+            }
+            setControl(ppu, c.sc, 1);
+            for (int f = 0; f < 2; f++) sys.runCycles(System::CYCLES_PER_FRAME);
+            w16(ppu, 0x0364, 0);
+            int status = 0;
+            const int bad = runCase(sys, scene, c.sc, 3, verbose, &status);
+            const bool ok = bad == 0 && (status & 3) == 0 && dropped == 0 && wdropped == 0;
+            std::printf("  %s: %s (%d glyphs, %d sprites, %d boxes; %d wrong pixels; late/overflow bits %d)\n", ok ? "ok  " : "FAIL", c.name, static_cast<int>(scene.glyphs.size()),
+                        static_cast<int>(scene.sprites.size()), static_cast<int>(scene.boxes.size()), bad, status & 3);
+            if (!ok) failures++;
+            w16(ppu, 0x0364, 0);
+        }
+        g_textOver = 0;
+        scene.glyphs.clear();
+        g_budget = ZPL_BAND_BUDGET;
+        clearWindow(scene); loadWindow(sys, scene);
+    }
+
+    if (!satOnly) {   // text saturation: full rows of 48 glyphs in consecutive bands (a run is the worst case for a backlog, like the sprites'), with sprites on top of it, at the top and the bottom of the frame
+        std::printf("== saturation with text: 9 consecutive rows of %u glyphs, sprites among them, plain and per-column Y layers\n", static_cast<unsigned>(ZPL_TEXT_MAX));
+        static const int scrolls[][4] = {{3, 3, 5, 6}, {0, 0, 0, 0}, {5, 5, 0, 3}};
+        int late = 0, wrongRuns = 0, runs = 0;
+        for (int wcfg = 0; wcfg < 2; wcfg++) for (const auto& sc : scrolls) for (int place = 0; place < 2; place++) for (int trial = 0; trial < 3; trial++) {
+            g_mode[0] = g_mode[1] = wcfg ? 2 : 0; randomTables(rng);
+            clearWindow(scene); loadWindow(sys, scene);
+            g_budget = ZPL_BAND_BUDGET;
+            addSprites(scene, rng, 14, 36, true);
+            std::vector<int> rows;
+            for (int i = 0; i < 9; i++) rows.push_back(place ? ZPL_BANDS - 9 + i : i);
+            addText(scene, rng, rows, ZPL_TEXT_MAX);
+            g_textOver = 0;
+            const unsigned dropped = loadSprites(sys, scene);
+            setControl(ppu, sc, 1);
+            for (int f = 0; f < 2; f++) sys.runCycles(System::CYCLES_PER_FRAME);
+            w16(ppu, 0x0364, 0);
+            int status = 0;
+            const int bad = runCase(sys, scene, sc, 3, false, &status);
+            runs++;
+            if (status & 3) late++;
+            if (bad || dropped) { wrongRuns++; std::printf("    FAIL: run %d (layers %s, place %d): %d wrong pixels, %u sprite pieces dropped\n", runs, wcfg ? "per-column Y" : "plain", place, bad, dropped); }
+            w16(ppu, 0x0364, 0);
+        }
+        const bool ok = late == 0 && wrongRuns == 0;
+        std::printf("  %s: %d runs, %d with a late or overflowed row, %d with wrong pixels\n", ok ? "ok  " : "FAIL", runs, late, wrongRuns);
+        if (!ok) failures++;
+        g_mode[0] = g_mode[1] = 0; g_l0t = false;
+        scene.glyphs.clear();
+        clearWindow(scene); loadWindow(sys, scene);
+    }
+
+    if (!satOnly) {   // text on top of the heaviest sprite bands: every band of a run holds the widest full set of sprites AND a full 48-glyph row (the frame block's 4 KiB limits how many bands can: `keep`)
+        std::printf("== saturation with text and full sprite bands (15 pieces a band, the widest cells), plain and both-layers-per-column-Y\n");
+        static const int scrolls[][4] = {{3, 3, 5, 6}, {5, 5, 0, 3}};
+        static const int variants[][3] = {{15, 32, 0}, {15, 64, 3}, {15, 16, 2}, {8, 4, 5}};
+        int late = 0, wrongRuns = 0, runs = 0, widest = 0, droppedRuns = 0;
+        for (int wcfg = 0; wcfg < 2; wcfg++) for (const auto& sc : scrolls) for (const auto& v : variants) for (int place = 0; place < 2; place++) {
+            g_mode[0] = g_mode[1] = wcfg ? 2 : 0; randomTables(rng);
+            clearWindow(scene); loadWindow(sys, scene);
+            g_budget = ZPL_BAND_BUDGET;
+            placeSaturation(scene, v, place, true);
+            const int perBand = std::min(15, v[0] * (v[2] ? 2 : 1));
+            const int avail = 4088 - static_cast<int>(tabBytes()) - 6 * ZPL_BANDS - 220;
+            const int nb = std::min(static_cast<int>(ZPL_BANDS), avail / (14 * perBand + 6));
+            const int first = place ? ZPL_BANDS - nb : 0;
+            const int keep = std::max(1, std::min(nb / 2, avail / (14 * perBand + 6 + 294)));
+            // the sprites of the bands past the first `keep` go; the kept bands carry the text
+            std::vector<ZPL_Sprite> kept;
+            for (const ZPL_Sprite& sp : scene.sprites) { const int band = sp.y / 8; if (band >= first + (place ? nb - keep : 0) && band < first + (place ? nb : keep)) kept.push_back(sp); }
+            scene.sprites = kept;
+            std::vector<int> rows;
+            for (int i = 0; i < keep; i++) rows.push_back(place ? ZPL_BANDS - keep + i : i);
+            addText(scene, rng, rows, ZPL_TEXT_MAX);
+            g_textOver = 0;
+            const unsigned dropped = loadSprites(sys, scene);
+            widest = std::max(widest, keep);
+            setControl(ppu, sc, 1);
+            for (int f = 0; f < 2; f++) sys.runCycles(System::CYCLES_PER_FRAME);
+            w16(ppu, 0x0364, 0);
+            int status = 0;
+            const int bad = runCase(sys, scene, sc, 3, false, &status);
+            runs++;
+            if (status & 3) late++;
+            if (dropped == 0 && bad) { wrongRuns++; std::printf("    FAIL: run %d (variant %d/%d/%d, layers %s, place %d, %d bands): %d wrong pixels\n", runs, v[0], v[1], v[2], wcfg ? "per-column Y" : "plain", place, keep, bad); }   // pixels are judged only when the builder dropped nothing (the reference draws every sprite); the late bit always
+            if (dropped) droppedRuns++;
+            w16(ppu, 0x0364, 0);
+        }
+        const bool ok = late == 0 && wrongRuns == 0;
+        std::printf("  %s: %d runs (up to %d consecutive bands of 15 sprites + 48 glyphs; %d had sprite pieces dropped by the budget, judged on the late bit only), %d with a late or overflowed row, %d with wrong pixels\n", ok ? "ok  " : "FAIL", runs, widest, droppedRuns, late, wrongRuns);
+        if (!ok) failures++;
+        g_mode[0] = g_mode[1] = 0; g_l0t = false;
+        scene.glyphs.clear();
+        clearWindow(scene); loadWindow(sys, scene);
+    }
+
     std::vector<unsigned long> budgetList = {ZPL_BAND_BUDGET};   // LAYERS_BUDGET=a,b,c: the saturation tests run at each
     if (const char* list = std::getenv("LAYERS_BUDGET")) { budgetList.clear(); for (const char* q = list; *q;) { budgetList.push_back(std::strtoul(q, const_cast<char**>(&q), 10)); if (*q == ',') q++; } }
 
-    if (!satOnly) {
+    if (!satOnly && !textOnly) {
     for (size_t wbi = 0; wbi < budgetList.size(); wbi++) {   // saturation with a window: whatever the window shape, the sprites the builder still admits never make a band late
         g_budget = budgetList[wbi];
         std::printf("== saturation with the window layer at a per-band budget of %lu, fine scroll on both layers\n", g_budget); g_statBand = g_statFrame = g_statWidest = g_statRuns = 0;
@@ -636,7 +811,7 @@ int main(int argc, char** argv) {
         g_budget = ZPL_BAND_BUDGET;
     }
 
-    if (!satOnly) {
+    if (!satOnly && !textOnly) {
     {   // sprite priority: behind BG0, between the layers, above both, against the per-pixel reference. BG0 gets the see-through tiles first, and L0FLAGS = T
         // (g_l0t) makes them see-through: only then does a sprite behind BG0 show at all (with BG0 opaque it must vanish, which the reference checks too)
         for (int c = 0; c < 64 * 64; c++) scene.map[0][c][1] = static_cast<uint16_t>((scene.map[0][c][1] & ~3) | (rng() % 4));
@@ -701,7 +876,7 @@ int main(int argc, char** argv) {
     }
 
 
-    if (!satOnly) {
+    if (!satOnly && !textOnly) {
     {   // raster layers: each layer plain, per-line X or per-column Y, against the per-pixel reference, alone and under sprites of every priority and a window.
         // The tables are random (0..511 everywhere), the worst case for the clip and the wrap; a per-line table of 256 words and a per-column one of 33.
         std::printf("== raster layers: per-line X and per-column Y on each layer, against the per-pixel reference\n");
