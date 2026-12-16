@@ -231,14 +231,18 @@ jobs:
     - name: Checkout code
       uses: actions/checkout@v4
 
+    - name: Install Qt6
+      # Not from Homebrew: this is a Tier 3 configuration with no bottles, so `brew install qt` builds Qt and its whole chain (llvm,
+      # rust, node, qtwebengine...) from source, takes over an hour and dies on upstream 404s (gnu-getopt). Prebuilt Qt, like Windows.
+      uses: jurplel/install-qt-action@v4
+      with:
+        version: '6.8.*'
+
     - name: Install dependencies
-      # The Intel image ships its own Python, so Homebrew's `brew link` of the python@3.x that qt pulls in fails on bin/idle3.x
-      # and fails the whole install. Let it fail once, force-link the Pythons, run the install again (it carries on from where
-      # it stopped) and then check that everything we build against is really there.
-      # Homebrew's parallel dependency installs also race to create /usr/local/var/homebrew/locks (Errno::EEXIST, a Tier 3
-      # configuration problem): make the directory first, and give the install up to three goes.
+      # Homebrew's parallel installs race to create /usr/local/var/homebrew/locks (Errno::EEXIST): make the directory first and
+      # give the install up to three goes, force-linking any Python between them (the image ships its own).
       run: |
-        pkgs="sdl2 qt vulkan-headers vulkan-loader molten-vk cmake"
+        pkgs="sdl2 vulkan-headers vulkan-loader molten-vk cmake"
         mkdir -p /usr/local/var/homebrew/locks
         for attempt in 1 2 3; do
           brew install $pkgs && break
@@ -251,7 +255,7 @@ jobs:
 
     - name: Configure CMake
       run: |
-        cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$(brew --prefix);$(brew --prefix qt)"
+        cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$(brew --prefix);$QT_ROOT_DIR"
 
     - name: Build
       run: |
