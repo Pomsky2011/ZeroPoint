@@ -63,6 +63,8 @@ if [ "$MODE" = all ]; then
         t cc_suite env ZP_BUILD="$ZP/build" bash "$DEV/tests/cc/run.sh"
         t png2zp python3 "$DEV/scripts/test_png2zp.py"
         t layers_lib env ZP_BUILD="$ZP/build" bash "$DEV/tests/layers/run.sh"
+        t mkfont python3 "$DEV/scripts/test_mkfont.py"
+        t terminal env ZP_BUILD="$ZP/build" bash "$DEV/tests/terminal/run.sh"
     fi
     echo "== determinism and movies"
     t test_determinism_hle "$BIN/test_determinism" none "$DEMO" 2

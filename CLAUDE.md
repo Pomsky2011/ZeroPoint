@@ -51,6 +51,7 @@ Don't change emulation behavior; if a change truly can't avoid it, ask first. Ru
   Demo cart: `ZPdevtools/ucode/layers/demo/build_demo.py` -> `build/demo.zpb`, run with `zeropoint_sdl` (or `dump_splash none <cart> ...` headless).
   C library for the console side: `ZPdevtools/include/zeropoint/zp_layers.h` (`docs/sdk/README.md`), example = the game template `ZPdevtools/game-template` (art as PNGs through `scripts/png2zp.py`, `docs/tools/png2zp.md`; `examples/layers-game/` builds it), tests `tests/cc/t16-t19`, `tests/layers/run.sh`, `scripts/test_png2zp.py`.
 
+- **Text terminal** (`ZPdevtools/include/zeropoint/zp_text.h`, `docs/sdk/text.md`, `examples/terminal/`, `scripts/mkfont.py`): CPU-side grid on the layers window layer, per-cell fg+bg, cursor, ANSI escapes, scrollback; colour = font baked per pair (glyphs x pairs tiles, tiles can't be made after `RUN`). Tests `tests/cc/t20_text.c`, `tests/terminal/run.sh`, `scripts/test_mkfont.py`.
 - **Boot ROM splash logo**: the ZEROPOINT plaque is drawn by the line blitter, one run per scanline, odd rows sliding in
   from the right and even from the left (slide-out at handoff). A display frame is 1/60 s (rev 13; the animation divisors
   `SLIDE_DIV`/`FADE_DIV` in `ZPbootROM/ppu/code/gen_mosaic.py` count frames). Interrupts nest at any instruction boundary and share `DP`, so each
