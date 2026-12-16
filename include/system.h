@@ -142,7 +142,9 @@ public:
     // one has exactly the bus it had on revision 13, so everything recorded on 13 replays: MIN_COMPATIBLE_REVISION stays 13).
     // Revision 15 added the PPU math port ($0220-$022F: a 32-bit product, sine and cosine, switched on by $0362 bit 1): off, those
     // addresses are plain memory, so everything recorded on 13 or 14 replays.
-    static constexpr uint32_t CORE_REVISION = 15;
+    // Revision 16 added the scaled blit ($0230-$024B: a 4bpp bitmap stretched into a rectangle with a row clip, switched on by $0362 bit 2): off, those
+    // addresses are plain memory too, so everything recorded on 13, 14 or 15 replays.
+    static constexpr uint32_t CORE_REVISION = 16;
     static constexpr uint32_t MIN_COMPATIBLE_REVISION = 13;
 
     // Load a real Boot ROM image (bank $E0) - e.g. ZPbootROM's bootrom.bin, or a demo that never hands

@@ -255,6 +255,46 @@ launch and the channel state are in `stateHash()`.
 The boot ROM splash uses it for the ZEROPOINT logo: one launch per scanline from the hblank handler, one row ahead
 (`ZPbootROM/ppu/code/gen_mosaic.py`, `emit_logo_section`). `test_line_blit` covers the unit.
 
+### Scaled Blit (rev 16)
+
+A rectangle of 4bpp pixels stretched, shrunk or flipped into the framebuffer by one launch: the line blitter's source and palette, plus a step per destination pixel in each
+direction, and a row clip like the tile blitter's. It exists because the PPU has no multiplier in its pixel path: a microcode sampler (`ZPdevtools/ucode/_proto/mode7`) pays ~20
+cycles a pixel, which makes a scaled 24 x 24 sprite one scanline of PPU time; the blit costs one cycle a pixel and none of the PPU's. Sprites that grow and shrink with distance
+(Mario Kart, F-Zero, a Mode 7 world with billboards) and a zooming background are what it is for.
+
+**Opt-in with `$0362` bit 2** (the same mode word as write-ahead and the math port, bits 0 and 1: write the OR of what you want). Off, which is the default and what a reset or a
+program load restores, `$0230-$024B` are plain memory exactly as on revision 13, so everything recorded on 13, 14 or 15 replays.
+
+**Launch port** (plain PPU memory the launch reads; words, little-endian; `MOVDP` the words in order and the last one launches):
+
+| Address | Meaning |
+|---------|---------|
+| `$0230` | SRC: PPU address of the bitmap's byte for texel (0, 0): rows of 4bpp indices, two to a byte, high nibble first (an even column) |
+| `$0232` | STRIDE: bytes from one bitmap row to the next |
+| `$0234`, `$0236` | U0, V0: the texel position of destination pixel (0, 0), 8.8 fixed point, unsigned 16 bit |
+| `$0238`, `$023A` | DU, DV: the step per destination pixel across (DU) and per destination row down (DV), 8.8, **signed**: negative flips, 256 = one texel a pixel (unscaled), 128 = 2x magnified |
+| `$023C`, `$023E` | X, Y: the destination rectangle's top left, signed 16 bit |
+| `$0240`, `$0242` | W, H: its size in pixels (W is cut to 1024) |
+| `$0244`, `$0246` | CLIP0, CLIP1: only destination rows in `[CLIP0, CLIP1)` (signed) are written; `$8000`, `$7FFF` clips nothing |
+| `$0248` | write = launch (the low byte of the word `MOVDP` stores) |
+| `$024A` | read: bits 0-3 = line/scaled channel busy; bit 7 = a launch was dropped (sticky). Any write clears bit 7 |
+
+**Which texel.** Destination pixel (i, j), i and j counted from the rectangle's own top left (so **cutting a rectangle into row bands with the clip does not move a texel**), reads
+`u = (U0 + i * DU) mod 65536` and `v = (V0 + j * DV) mod 65536`: column `u >> 8`, row `v >> 8`, at byte `SRC + row * STRIDE + (column >> 1)` (modulo 64 KiB), the high nibble for an even
+column. So a bitmap wraps at 256 texels in each direction by itself (a tiling background, a scrolling one), and there are no bounds to configure: keep the steps inside the bitmap
+if you do not want the wrap. Nearest texel, no filtering. Texel centres are the program's business: start U0 / V0 half a step in for symmetric results.
+
+**Behaviour.** The port is snapshotted at launch into a free channel of the line blitter's four (they are shared: a launch with all four busy is **dropped** and bit 7 set, like a
+line launch). The pixels are written when the channel completes, `8 + rows * W` cycles later, where `rows` is the number of rows of the rectangle that the clip and the screen
+(0-255) let through: a clipped band costs only its rows, so a sprite cut into 8-row bands costs about what it would whole. **Scaled blits retire in launch order**, and after every
+tile blit launched before them (and a later `TILEDRAW` after them), so overlapping sprites keep their z-order whatever they cost: a small sprite launched after a big one lands on
+top even though it would finish first. (The line blitter keeps no order.) That also means a launch waits behind a big earlier one: a whole-screen background (57,000 cycles) holds
+every later sprite until it is done, so cut it into bands. The source and the live palette16 are read at
+completion, like the other blits. A palette entry with alpha 0 is transparent (the pixel is left alone); columns off the scanline and rows outside the rolling window are dropped by
+the display like every other blit. Both the launch and the channel state are in `stateHash()` (only when a scaled blit is in flight, or the port is on, so a machine that never
+uses it hashes as before). Test: `bin/test_scale_blit` (the port off, exact timing, 8000 random launches in both render modes against an independent reference, band cutting, the
+channel pool, a real PPU program launching it with `MOVDP`, stepped vs batched).
+
 ### Tile-Row Queue (write-ahead)
 
 `TILEDRAW` makes the program issue every tile itself (~33 cycles of PPU time each, and each must land inside its

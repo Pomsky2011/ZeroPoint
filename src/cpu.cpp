@@ -3133,7 +3133,7 @@ WatchClass CPU::classifyLoad(uint32_t address) const {
         // The PPU's read-side specials (PPU::handleMemoryRead): scanline, VOC, blit status, queue registers; and the
         // framebuffer / open-bus range.
         if (offset == 0x00E0 || offset == 0x00E1 || (offset >= 0x00F0 && offset <= 0x00FF) || offset == 0x034A ||
-            (offset >= 0x0360 && offset <= 0x0367) || (offset >= 0x0220 && offset <= 0x022F)) return WatchClass::PpuPort;   // $0220-$022F: the math port (computed)
+            (offset >= 0x0360 && offset <= 0x0367) || (offset >= 0x0220 && offset <= 0x022F) || offset == 0x024A) return WatchClass::PpuPort;   // $0220-$022F: the math port (computed); $024A: the scaled blit's status
         if (offset >= 0xC000) return WatchClass::PpuFb;
         return WatchClass::PpuMem;
     }

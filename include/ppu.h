@@ -311,8 +311,10 @@ private:
         std::array<uint8_t, 4> translucency{};   // tileTranslucency snapshot at dispatch
         // Line blits (channels NUM_BLIT_CHANNELS..): kind 1, x/y above are the destination pixel (x signed), the
         // source is `lineCount` 4bpp palette indices at PPU address `lineSrc`. See startLineBlit().
-        uint8_t kind = 0;            // 0 = tile blit, 1 = line blit
+        uint8_t kind = 0;            // 0 = tile blit, 1 = line blit, 2 = scaled blit (rev 16)
         uint16_t lineSrc = 0, lineCount = 0;
+        // Scaled blits (kind 2): x/y above are the destination's top left (signed), lineSrc the source's first byte. See startScaleBlit().
+        uint16_t sStride = 0, sU0 = 0, sV0 = 0, sDu = 0, sDv = 0, sW = 0, sH = 0, sClip0 = 0, sClip1 = 0;
         // Blits dispatched by the tile-row queue keep their rows in the absolute row space (frameRowOffset + y), so a
         // blit that completes after the frame boundary still lands in the frame it was queued for; x/y above are unused for y.
         bool fromQueue = false;
@@ -372,7 +374,12 @@ private:
     // The operands are ordinary PPU memory, so the results are pure functions of memory and the port has no state of its own (docs/ppu.md "Math port").
     static constexpr uint16_t MATH_A = 0x0220, MATH_B = 0x0222, MATH_LO = 0x0224, MATH_HI_S = 0x0226, MATH_HI_U = 0x0228,
                               MATH_ANGLE = 0x022A, MATH_SIN = 0x022C, MATH_COS = 0x022E, MATH_END = 0x022F;
-    static constexpr uint8_t TQ_MODE_WRITE_AHEAD = 0x01, TQ_MODE_MATH = 0x02;
+    static constexpr uint8_t TQ_MODE_WRITE_AHEAD = 0x01, TQ_MODE_MATH = 0x02, TQ_MODE_SCALE = 0x04;
+    // Scaled blit port (rev 16; opt-in: $0362 bit 2, off = plain memory as on rev 13). Words at $0230-$024B, launched by a write to $0248 (docs/ppu.md "Scaled blit").
+    static constexpr uint16_t SCALE_PORT_SRC = 0x0230, SCALE_PORT_STRIDE = 0x0232, SCALE_PORT_U0 = 0x0234, SCALE_PORT_V0 = 0x0236, SCALE_PORT_DU = 0x0238,
+                              SCALE_PORT_DV = 0x023A, SCALE_PORT_X = 0x023C, SCALE_PORT_Y = 0x023E, SCALE_PORT_W = 0x0240, SCALE_PORT_H = 0x0242,
+                              SCALE_PORT_CLIP0 = 0x0244, SCALE_PORT_CLIP1 = 0x0246, SCALE_PORT_GO = 0x0248, SCALE_PORT_STATUS = 0x024A;
+    static constexpr uint16_t SCALE_MAX_W = 1024;          // the widest destination a launch takes (wider is cut to this)
     static constexpr uint32_t TQ_CAPACITY = 128;          // cells pending across all queued rows
     static constexpr uint32_t TQ_DISPATCH_CYCLES = 8;     // hardware cost of reading a cell and dispatching it
     struct RowCmd {
@@ -402,6 +409,8 @@ private:
     bool tqLate = false, tqOverflow = false;              // sticky status bits ($0364)
     bool writeAhead = false;                              // $0362 bit 0: the $C000-$FFFF windows read open bus
     bool mathPort = false;                                // $0362 bit 1: the math port at $0220-$022F is live
+    bool scalePort = false;                               // $0362 bit 2: the scaled blit port at $0230-$024B is live
+    bool scaleOverrun = false;                            // sticky: a scaled launch was dropped because all four line/scale channels were busy
     uint8_t mathPortByte(uint16_t address) const;         // one byte of a result word (or, for A / B / ANGLE, what was written)
     void resetQueue();
     void startRowCommand();                               // the $035E write
@@ -420,6 +429,8 @@ private:
     uint8_t framebufferByte(uint16_t address) const;      // the raw rolling buffer, unaffected by writeAhead (blits read it back)
     void startLineBlit();                       // the $0348 write: snapshot the port into a free line channel
     void executeLineBlit(const BlitChannel& channel);
+    void startScaleBlit();                      // the $0248 write (rev 16): snapshot the scaled port into a free line channel
+    void executeScaleBlit(const BlitChannel& channel);
     // Count of currently-busy blitChannels entries, kept in lockstep with each ch.busy flip (a dispatch sets it,
     // retireFront() clears it on completion).
     int busyBlitChannelCount = 0;

@@ -62,6 +62,8 @@ constexpr uint16_t TILE_PIXELS       = 64;
 // Line blitter: setup + one cycle per source pixel (the engine streams the run, nothing is re-decoded per pixel).
 constexpr uint16_t CYC_LINE_BASE     = 8;
 constexpr uint16_t CYC_LINE_PX       = 1;
+constexpr uint16_t CYC_SCALE_BASE    = 8;     // scaled blit: 8 + one cycle per destination pixel of each row it writes (rev 16)
+constexpr uint16_t CYC_SCALE_PX      = 1;
 } // namespace
 
 PPU::PPU()
@@ -837,6 +839,15 @@ uint8_t PPU::handleMemoryRead(uint16_t address) const {
         return handleVOCRead(address);
     }
 
+    // Scaled blit status (rev 16, opt-in): the same busy bits as the line blitter's (they share the four channels), bit 7 = a scaled launch was dropped
+    if (scalePort && address == SCALE_PORT_STATUS) {
+        uint8_t status = scaleOverrun ? LINE_STATUS_OVERRUN : 0;
+        for (size_t i = 0; i < NUM_LINE_CHANNELS; i++)
+            if (blitChannels[NUM_BLIT_CHANNELS + i].busy) status |= static_cast<uint8_t>(1u << i);
+        return status;
+    }
+    if (scalePort && address == SCALE_PORT_STATUS + 1) return 0;
+
     if (address == LINE_PORT_STATUS) {
         uint8_t status = lineOverrun ? LINE_STATUS_OVERRUN : 0;
         for (size_t i = 0; i < NUM_LINE_CHANNELS; i++)
@@ -932,18 +943,20 @@ void PPU::handleMemoryWrite(uint16_t address, uint8_t value) {
     // word a MOVDP stores) is the trigger; a write to $034A clears the sticky overrun flag.
     if (address == LINE_PORT_GO) startLineBlit();
     if (address == LINE_PORT_STATUS) lineOverrun = false;
+    if (scalePort && address == SCALE_PORT_GO) startScaleBlit();
+    if (scalePort && address == SCALE_PORT_STATUS) scaleOverrun = false;
 
     // Tile-row queue: $0360 launches, a write to $0364/$0365 clears the sticky bits, $0362 bit 0 is write-ahead mode.
     if (address == TQ_GO) startRowCommand();
     if (address == TQ_STATUS || address == TQ_STATUS + 1) { tqLate = false; tqOverflow = false; }
-    if (address == TQ_MODE) { writeAhead = (value & TQ_MODE_WRITE_AHEAD) != 0; mathPort = (value & TQ_MODE_MATH) != 0; }
+    if (address == TQ_MODE) { writeAhead = (value & TQ_MODE_WRITE_AHEAD) != 0; mathPort = (value & TQ_MODE_MATH) != 0; scalePort = (value & TQ_MODE_SCALE) != 0; }
 }
 
 void PPU::resetQueue() {
     tqHead = tqCount = tqPending = 0;
     tqAt = 0;
     tqHeld = false;
-    tqLate = tqOverflow = writeAhead = mathPort = false;
+    tqLate = tqOverflow = writeAhead = mathPort = scalePort = scaleOverrun = false;
     for (auto& c : tqRing) c = RowCmd();
     refreshEvent();
 }
@@ -1141,6 +1154,79 @@ void PPU::executeLineBlit(const BlitChannel& ch) {
             }
         } else {
             display->setPixel32(x0 + i, y, color);
+        }
+    }
+}
+
+void PPU::startScaleBlit() {
+    // Snapshot the port into a free line channel (the line blitter's four are shared). The pixels are written when the channel completes, 8 + one cycle per destination
+    // pixel of each row written (the rows of the rectangle inside the clip window and the screen; the width is cut to SCALE_MAX_W). All four busy: dropped, sticky bit 7.
+    auto word = [this](uint16_t a) { return static_cast<uint16_t>(memory[a] | (memory[a + 1] << 8)); };
+    for (size_t i = NUM_BLIT_CHANNELS; i < blitChannels.size(); i++) {
+        BlitChannel& ch = blitChannels[i];
+        if (ch.busy) continue;
+        ch = BlitChannel();
+        ch.kind = 2;
+        ch.lineSrc = word(SCALE_PORT_SRC);
+        ch.sStride = word(SCALE_PORT_STRIDE);
+        ch.sU0 = word(SCALE_PORT_U0); ch.sV0 = word(SCALE_PORT_V0);
+        ch.sDu = word(SCALE_PORT_DU); ch.sDv = word(SCALE_PORT_DV);
+        ch.x = word(SCALE_PORT_X); ch.y = word(SCALE_PORT_Y);
+        ch.sW = std::min<uint16_t>(word(SCALE_PORT_W), SCALE_MAX_W); ch.sH = word(SCALE_PORT_H);
+        ch.sClip0 = word(SCALE_PORT_CLIP0); ch.sClip1 = word(SCALE_PORT_CLIP1);
+        const int y0 = static_cast<int16_t>(ch.y);
+        const int lo = std::max({y0, static_cast<int>(static_cast<int16_t>(ch.sClip0)), 0});
+        const int hi = std::min({y0 + static_cast<int>(ch.sH), static_cast<int>(static_cast<int16_t>(ch.sClip1)), 256});
+        const uint64_t rows = hi > lo ? static_cast<uint64_t>(hi - lo) : 0;
+        ch.busy = true;
+        busyBlitChannelCount++;
+        // Retires in launch order, and after every tile blit launched before it (a later one retires after it): overlapping sprites keep their z-order whatever they cost,
+        // the same rule TILEDRAW follows. The line blitter keeps no order.
+        ch.completeAt = std::max(clk + CYC_SCALE_BASE + rows * ch.sW * CYC_SCALE_PX, lastTileCompleteAt + 1);
+        lastTileCompleteAt = ch.completeAt;
+        flightInsert(ch.completeAt, static_cast<unsigned>(i));
+        refreshEvent();
+        return;
+    }
+    scaleOverrun = true;
+}
+
+void PPU::executeScaleBlit(const BlitChannel& ch) {
+    // The destination rectangle (x, y signed; sW wide, sH high) is filled from a 4bpp palette16 bitmap at lineSrc, sStride bytes a row. Destination pixel (i, j) reads the
+    // texel at u = U0 + i DU, v = V0 + j DV (8.8, modulo 65536, so a bitmap wraps at 256 texels each way and a negative step flips): column u >> 8, row v >> 8, at byte
+    // lineSrc + row * sStride + (column >> 1), high nibble first for an even column, modulo 64 KiB. Only rows inside [clip0, clip1) (signed) and the screen are written; j counts from
+    // the rectangle's own top, not from the clip, so clipping a rectangle into bands does not move its texels. A palette entry with alpha 0 is transparent. Columns off the
+    // scanline and rows outside the rolling window are dropped by the display like every other blit.
+    if (display == nullptr) return;
+    const int x0 = static_cast<int16_t>(ch.x);
+    const int y0 = static_cast<int16_t>(ch.y);
+    const int lo = std::max({y0, static_cast<int>(static_cast<int16_t>(ch.sClip0)), 0});
+    const int hi = std::min({y0 + static_cast<int>(ch.sH), static_cast<int>(static_cast<int16_t>(ch.sClip1)), 256});
+    const int i0 = std::max(0, -x0), i1 = std::min(static_cast<int>(ch.sW), 256 - x0);
+    if (hi <= lo || i1 <= i0) return;
+    const bool mode16 = display->getRenderMode() == RenderMode::RGBA16;
+    const int du = static_cast<int16_t>(ch.sDu), dv = static_cast<int16_t>(ch.sDv);
+    for (int r = lo; r < hi; r++) {
+        uint8_t* base = display->rowBase(r);
+        if (base == nullptr) continue;
+        const int j = r - y0;
+        const uint32_t v = static_cast<uint16_t>(ch.sV0 + j * dv);
+        const uint32_t rowSrc = static_cast<uint32_t>(ch.lineSrc) + (v >> 8) * ch.sStride;
+        for (int i = i0; i < i1; i++) {
+            const uint32_t u = static_cast<uint16_t>(ch.sU0 + i * du);
+            const uint32_t col = u >> 8;
+            const uint8_t pair = memory[static_cast<uint16_t>(rowSrc + (col >> 1))];
+            const uint32_t color = palette16Expanded[(col & 1) ? (pair & 0x0F) : (pair >> 4)];
+            if ((color & 0xFF) == 0) continue;
+            if (mode16) {
+                const uint16_t c16 = Display::color32To16(color);
+                uint8_t* px = base + 2 * (x0 + i);
+                px[0] = c16 & 0xFF;
+                px[1] = c16 >> 8;
+            } else {
+                uint8_t* px = base + 4 * (x0 + i);
+                px[0] = color >> 24; px[1] = (color >> 16) & 0xFF; px[2] = (color >> 8) & 0xFF; px[3] = color & 0xFF;
+            }
         }
     }
 }
@@ -1632,6 +1718,7 @@ void PPU::executeBlit(const BlitChannel& channel) {
     // case) so it can complete long after the instruction that issued it.
     if (display == nullptr) return;
     if (channel.kind == 1) { executeLineBlit(channel); return; }
+    if (channel.kind == 2) { executeScaleBlit(channel); return; }
 
     // x is signed (like the line blitter's), so a tile can hang off the left edge; the display clips it per pixel.
     const int x = static_cast<int16_t>(channel.x);
@@ -1886,12 +1973,15 @@ uint64_t PPU::stateHash() const {
         h = fnvv(h, c.tileBank); h = fnvv(h, c.tileId); h = fnvv(h, c.tileMode); h = fnvv(h, c.blendMode); h = fnvv(h, c.attrs); h = fnvv(h, c.clipY0); h = fnvv(h, c.clipY1);
         h = fnv(h, c.translucency.data(), c.translucency.size());
         h = fnvv(h, c.kind); h = fnvv(h, c.lineSrc); h = fnvv(h, c.lineCount);
+        if (c.kind == 2) { h = fnvv(h, c.sStride); h = fnvv(h, c.sU0); h = fnvv(h, c.sV0); h = fnvv(h, c.sDu); h = fnvv(h, c.sDv); h = fnvv(h, c.sW); h = fnvv(h, c.sH); h = fnvv(h, c.sClip0); h = fnvv(h, c.sClip1); }   // only a scaled blit has them
         h = fnvv(h, c.fromQueue); h = fnvv(h, c.absY); h = fnvv(h, c.absClip0); h = fnvv(h, c.absClip1);
         h = fnvv(h, c.rowLo); h = fnvv(h, c.rowHi); h = fnvv(h, c.colLo); h = fnvv(h, c.colHi);
     }
     h = fnvv(h, tqPending); h = fnvv(h, tqCount);
     h = fnvv(h, static_cast<uint32_t>(tqPending != 0 && !tqHeld && tqAt > clk + 1 ? tqAt - clk - 1 : 0));   // the cooldown still to run
     h = fnvv(h, tqLate); h = fnvv(h, tqOverflow); h = fnvv(h, writeAhead);
+    if (scalePort) h = fnvv(h, 0x5343414Cu);   // likewise the scaled blit port (rev 16), and its sticky bit
+    if (scaleOverrun) h = fnvv(h, 0x4F564552u);
     if (mathPort) h = fnvv(h, 0x4D415448u);   // only when on: a machine that never turns it on hashes as it did before rev 15
     for (uint32_t i = 0; i < tqCount; i++) {
         const RowCmd& c = tqRing[(tqHead + i) % TQ_CAPACITY];

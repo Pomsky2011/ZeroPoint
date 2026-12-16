@@ -34,6 +34,7 @@ it stopped doing so.** (Why replay can't silently drift: `docs/determinism-proof
   Revision 14 added the cartridge's battery save RAM; a cartridge without it is the revision-13 machine, so 13 movies still replay
   (`MIN_COMPATIBLE_REVISION` stays 13) and a movie that carries a save must say revision 14.
   Revision 15 added the PPU math port (docs/ppu.md "Math port"), which is off until a program turns it on, so 13 and 14 movies still replay too.
+  Revision 16 added the scaled blit (docs/ppu.md "Scaled blit"), off until a program turns it on too: movies from 13 to 15 replay.
   A movie that uses the dev unit or `serial` events must say revision 11 or later.
 
 Movie time keeps counting while a halted CPU freezes the machine, and across resets, so a reset event on a halted machine

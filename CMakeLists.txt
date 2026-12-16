@@ -487,6 +487,9 @@ set_target_properties(test_row_queue PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE
 add_executable(test_ppu_math tools/test_ppu_math.cpp)
 target_link_libraries(test_ppu_math zeropoint_core)
 set_target_properties(test_ppu_math PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+add_executable(test_scale_blit tools/test_scale_blit.cpp)
+target_link_libraries(test_scale_blit zeropoint_core)
+set_target_properties(test_scale_blit PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 
 # Needs the layers microcode's generated headers from the sibling ZPdevtools checkout (CI only checks out this repo).
 if(EXISTS ${CMAKE_SOURCE_DIR}/../ZPdevtools/ucode/layers/zp_layers_window.h)
