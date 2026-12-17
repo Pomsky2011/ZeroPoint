@@ -261,6 +261,10 @@ private:
         int depth = 0;
         uint32_t tick = 0;
         uint64_t startCycle = 0;
+        // Revision 18: the AROM bank this engine last selected (0xFF = none yet), and for a score streamed from the audio ROM, the window its pointer is in.
+        uint8_t lastBank = 0xFF;
+        bool audioScore = false;
+        uint8_t scoreBank = 0;
     };
     bool hleBios = false;
     HleMode hleMode = HleMode::None;
@@ -272,6 +276,7 @@ private:
     bool hleRunEvent();                     // false on END
     void hleReadDelta();
     uint8_t hleFetch();
+    void hleSelectBank(uint8_t bank);
     void hleStop(int c);
     void hleWrite16(uint16_t reg, uint16_t value);
 

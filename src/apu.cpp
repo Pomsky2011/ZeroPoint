@@ -1368,6 +1368,8 @@ uint64_t APU::stateHash() const {
         for (int i = 0; i < 3; i++) { mixv(c.slideTicks[i]); mixv(c.slideDelta[i]); }
     }
     mixv(hle.ptr); mixv(hle.cnt); mixv(hle.waiting); mixv(hle.depth); mixv(hle.tick); mixv(hle.startCycle);
+    if (hle.lastBank != 0xFF) mixv(hle.lastBank);                            // both only with an audio ROM
+    if (hle.audioScore) { mixv(hle.audioScore); mixv(hle.scoreBank); }
     for (const auto& f : hle.frames) { mixv(f.ptr); mixv(f.count); mixv(f.started); }
     return h;
 }

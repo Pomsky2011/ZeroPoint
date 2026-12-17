@@ -112,11 +112,28 @@ void APU::hleStartEngine(uint16_t entry) {
     hle.startCycle = cycleCount + ENGINE_INIT_CYCLES;
     memory[TICK_COUNTER] = 0;
     memory[TICK_COUNTER + 1] = 0;
+    hle.audioScore = !audioImage.empty() && entry >= AROM_BASE;
+    if (hle.audioScore) hleSelectBank(0);
     hleReadDelta();
     hleMode = HleMode::Engine;
 }
 
-uint8_t APU::hleFetch() { return memory[hle.ptr++]; }
+// The engine owns the bank register while it plays, and writes it only when the bank it wants is not the one it last selected.
+void APU::hleSelectBank(uint8_t bank) {
+    if (hle.lastBank == bank) return;
+    hle.lastBank = bank;
+    writeByte(0x0080, bank);
+}
+
+uint8_t APU::hleFetch() {
+    if (!hle.audioScore) return memory[hle.ptr++];
+    const uint8_t b = readByte(hle.ptr++);
+    if (hle.ptr == 0) {                 // ran off $FFFF: the score goes on at the start of the next window
+        hle.ptr = AROM_BASE;
+        hleSelectBank(++hle.scoreBank);
+    }
+    return b;
+}
 
 // CNT = the delta of the event at the pointer (one byte, or $80|hi then lo).
 void APU::hleReadDelta() {
@@ -143,6 +160,11 @@ bool APU::hleRunEvent() {
     const uint8_t op = hleFetch();
     uint16_t jump = 0;
     bool jumped = false;
+
+    if (op == OP_NOTEB && audioImage.empty()) {   // without an audio ROM $0A is what it was on revision 17: unknown, so END
+        for (int c = 0; c < 16; c++) hleStop(c);
+        return false;
+    }
 
     switch (op) {
     case OP_NOTE:
@@ -253,6 +275,7 @@ bool APU::hleRunEvent() {
 }
 
 void APU::hleTick() {
+    if (hle.audioScore) hleSelectBank(hle.scoreBank);   // the last tick's notes may have left a sample bank selected
     if (hle.waiting && memory[MAILBOX] != 0) hle.waiting = false;
 
     while (!hle.waiting && hle.cnt == 0) {
@@ -290,7 +313,7 @@ void APU::hleTick() {
         if (ch.pending) {
             ch.stl = ch.pending;
             ch.pending = 0;
-            if (ch.bank != 0xFF) { writeByte(0x0080, ch.bank); ch.bank = 0xFF; }   // the bank the note starts under, selected just before its STL write
+            if (ch.bank != 0xFF) { hleSelectBank(ch.bank); ch.bank = 0xFF; }   // the bank the note starts under, selected just before its STL write
             hleWrite16(0x50 + 2 * c, ch.stl);
         }
     }

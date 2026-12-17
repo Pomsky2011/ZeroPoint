@@ -4,7 +4,7 @@ Fantasy console with custom PPU (graphics), APU (audio), and DEF88186 CPU.
 
 ## Status: emulator + Boot ROM done (retail and dev images); only ZPdevtools work and release engineering remain
 
-**All new revisions must be backwards compatible with revision 17** (`System::CORE_REVISION`, now 17; v1.0.0 is not out, so rev 17 broke compat on purpose: blits keep the palette bank + translucency they were *launched* with, palette banks, divide, affine/fill/line-triangle engines; rev 13 broke everything before it, rev 14 cartridge save RAM, 15 the opt-in math port, 16 the opt-in scaled blit). ROMs, movies and goldens that run on rev 17 must keep running identically.
+**All new revisions must be backwards compatible with revision 17** (`System::CORE_REVISION`, now 18 (additive: cartridge audio ROM); v1.0.0 is not out, so rev 17 broke compat on purpose: blits keep the palette bank + translucency they were *launched* with, palette banks, divide, affine/fill/line-triangle engines; rev 13 broke everything before it, rev 14 cartridge save RAM, 15 the opt-in math port, 16 the opt-in scaled blit). ROMs, movies and goldens that run on rev 17 must keep running identically.
 Don't change emulation behavior; if a change truly can't avoid it, ask first. Run `tools/run_tests.sh` (all suites, ~7 min).
 
 **Minimum requirements** (host running the emulator): 2 cores, PassMark single-thread rating of 1500.
@@ -422,7 +422,7 @@ See `ZPdevtools/docs/dos/README.md` for details
 - **Batched master clock**: `System::runCycles`/`stepFrame` apply quiet cycles (only PPU ticks + pixel counter) in
   bulk and run event cycles through `step()`; state-identical, checked by `bin/test_batched`. ~1.9-3x so far (busy PPU ~1x real time); see
   `docs/batched-clock.md` for the profile and what a 3x target still needs (PPU JIT).
-- **Cartridge audio ROM** (rev 18, header flags bit 1, `docs/zpb-format.md` "Audio ROM"): n x 12 KiB windows at the end of the ROM data become AROM banks (kept through APU resets); the mixer reads samples from `$9000-$FFFF` with the bank latched at channel start; APU bank register `$0080` (only with an audio ROM). Compatible with rev 17 (no audio ROM = identical). Test `bin/test_apu_arom`.
+- **Cartridge audio ROM** (rev 18, header flags bit 1, `docs/zpb-format.md` "Audio ROM"): n x 12 KiB windows at the end of the ROM data become AROM banks (kept through APU resets); the mixer reads samples from `$9000-$FFFF` with the bank latched at channel start; APU bank register `$0080` (only with an audio ROM). ZPA: `NOTEB` ($0A) notes pick a bank, and a score with entry `$D000` streams from the audio ROM. Compatible with rev 17 (no audio ROM = identical, `$0A` = END). Tests `bin/test_apu_arom`, `ZPdevtools/scripts/test_zpa_engine.py`.
 - **APU is NOT reset at handoff** (known flaw, left on purpose): it holds the BIOS engine's leftovers (real APU BIOS vs HLE differ), so a
   cartridge must `APUCTRL=$03` (reset+halt), upload, set PC, `$04` (resume) before its own APU program — `docs/boot-handoff.md`
 - **Boot ROM PPU handoff**: after a good signature the splash fades to black and the PPU is reset (idle, black);
