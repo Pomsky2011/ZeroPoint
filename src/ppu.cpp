@@ -151,16 +151,9 @@ void PPU::reset() {
     resetQueue();
 
     // Initialize palette system (default grayscale palettes)
-    for (int i = 0; i < 16; i++) {
-        uint8_t gray = (i << 4) | i;  // 0x00, 0x11, 0x22, ... 0xFF
-        palette16[i] = ((gray >> 3) << 11) | ((gray >> 3) << 6) | ((gray >> 3) << 1) | 1;  // 16-bit BBGR
-    }
-    refreshPalette16Expanded();
-    for (int i = 0; i < 256; i++) {
-        palette256[i] = (i << 24) | (i << 16) | (i << 8) | 0xFF;  // 32-bit RGBA grayscale
-    }
+    for (unsigned b = 0; b < PAL_BANKS; b++) { palBanks[b] = std::make_shared<PalSnap>(); setGrayPalettes(*palBanks[b]); }
+    palWrite = palRead = 0;
     tileTranslucency.fill(0x0F);  // Fully opaque by default
-    dropTileLuts();   // (also after palette256, which the table below it is derived from)
     tileBlendMode = 0;
     tileAttrs = 0;
 
@@ -422,6 +415,7 @@ void PPU::retireFront() {
     nFlight--;
     BlitChannel& due = blitChannels[idx];
     executeBlit(due);
+    due.pal.reset();   // the snapshot is let go: a palette write to that bank need not copy it any more
     due.busy = false;
     busyBlitChannelCount--;
     if (idx < NUM_BLIT_CHANNELS) tileBusyMask &= ~(1u << idx);
@@ -623,16 +617,8 @@ void PPU::opCLRTILE(const DecodedOp&) {
         instrCycles = CYC_CLRTILE;  // bulk fixed-function clear
 }
 void PPU::opCLRPALETTE(const DecodedOp&) {
-        // clrpalette - clear both palettes to default grayscale
-        for (int i = 0; i < 16; i++) {
-            uint8_t gray = (i << 4) | i;
-            palette16[i] = ((gray >> 3) << 11) | ((gray >> 3) << 6) | ((gray >> 3) << 1) | 1;
-        }
-        refreshPalette16Expanded();
-        for (int i = 0; i < 256; i++) {
-            palette256[i] = (i << 24) | (i << 16) | (i << 8) | 0xFF;
-        }
-        dropTileLuts();
+        // clrpalette - clear both palettes (of the bank the loads go to) to default grayscale
+        setGrayPalettes(palMutable(effPalWrite()));
         instrCycles = CYC_CLRPAL;  // bulk fixed-function reset
 }
 void PPU::opTILEDRAW(const DecodedOp&) {
@@ -680,6 +666,7 @@ void PPU::opTILEDRAW(const DecodedOp&) {
             ch.attrs = attrs;
             ch.clipY0 = clipY0; ch.clipY1 = clipY1;
             ch.translucency = tileTranslucency;
+            ch.pal = palSnapshot();
 
             refreshEvent();
 
@@ -833,6 +820,7 @@ uint8_t PPU::handleMemoryRead(uint16_t address) const {
 
     // Math port (rev 15, opt-in): the results are computed from the operands in memory
     if (mathPort && address >= MATH_A && address <= MATH_END) return mathPortByte(address);
+    if (mathPort && address >= DIV_NL && address <= DIV_END) return divPortByte(address);
 
     // VOC registers: 0x00F0-0x00FF
     if (address >= 0x00F0 && address <= 0x00FF) {
@@ -847,6 +835,10 @@ uint8_t PPU::handleMemoryRead(uint16_t address) const {
         return status;
     }
     if (scalePort && address == SCALE_PORT_STATUS + 1) return 0;
+
+    // The rev 17 draw engines' status words (opt-in with $0362 bit 3): the same busy bits, bit 7 = a draw launch was dropped
+    if (draw17Port && (address == AFF_PORT_STATUS || address == FILL_PORT_STATUS || address == TRI_PORT_STATUS)) return drawStatus();
+    if (draw17Port && (address == AFF_PORT_STATUS + 1 || address == FILL_PORT_STATUS + 1 || address == TRI_PORT_STATUS + 1)) return 0;
 
     if (address == LINE_PORT_STATUS) {
         uint8_t status = lineOverrun ? LINE_STATUS_OVERRUN : 0;
@@ -916,9 +908,9 @@ void PPU::handleMemoryWrite(uint16_t address, uint8_t value) {
         // (VOC_PALETTE_MODE) picks which table the index in $0104 selects.
         uint32_t color = 0;
         if ((vocRegisters.renderModeControl & VOC_PALETTE_MODE) != 0) {
-            color = palette256[memory[0x0104]];
+            color = palBanks[effPalRead()]->p256[memory[0x0104]];
         } else {
-            color = palette16Expanded[memory[0x0104] & 0x0F];
+            color = palBanks[effPalRead()]->p16[memory[0x0104] & 0x0F];
         }
 
         // Draw pixel to display
@@ -944,19 +936,25 @@ void PPU::handleMemoryWrite(uint16_t address, uint8_t value) {
     if (address == LINE_PORT_GO) startLineBlit();
     if (address == LINE_PORT_STATUS) lineOverrun = false;
     if (scalePort && address == SCALE_PORT_GO) startScaleBlit();
+    if (draw17Port && address == AFF_PORT_GO) startDraw(3, AFF_PORT_SRC, AFF_WORDS);
+    if (draw17Port && address == FILL_PORT_GO) startDraw(4, FILL_PORT_X, FILL_WORDS);
+    if (draw17Port && address == TRI_PORT_GO) startDraw(5, TRI_PORT_FLAGS, TRI_WORDS);
     if (scalePort && address == SCALE_PORT_STATUS) scaleOverrun = false;
+    if (draw17Port && (address == AFF_PORT_STATUS || address == FILL_PORT_STATUS || address == TRI_PORT_STATUS)) drawOverrun = false;
 
     // Tile-row queue: $0360 launches, a write to $0364/$0365 clears the sticky bits, $0362 bit 0 is write-ahead mode.
     if (address == TQ_GO) startRowCommand();
     if (address == TQ_STATUS || address == TQ_STATUS + 1) { tqLate = false; tqOverflow = false; }
-    if (address == TQ_MODE) { writeAhead = (value & TQ_MODE_WRITE_AHEAD) != 0; mathPort = (value & TQ_MODE_MATH) != 0; scalePort = (value & TQ_MODE_SCALE) != 0; }
+    if (address == TQ_MODE) { writeAhead = (value & TQ_MODE_WRITE_AHEAD) != 0; mathPort = (value & TQ_MODE_MATH) != 0; scalePort = (value & TQ_MODE_SCALE) != 0; draw17Port = (value & TQ_MODE_DRAW) != 0; }
+    if (address == PAL_PORT_W) palWrite = static_cast<uint8_t>(value % PAL_BANKS);   // the low byte of the word; a word write's high byte is a don't-care
+    if (address == PAL_PORT_R) palRead = static_cast<uint8_t>(value % PAL_BANKS);
 }
 
 void PPU::resetQueue() {
     tqHead = tqCount = tqPending = 0;
     tqAt = 0;
     tqHeld = false;
-    tqLate = tqOverflow = writeAhead = mathPort = scalePort = scaleOverrun = false;
+    tqLate = tqOverflow = writeAhead = mathPort = scalePort = scaleOverrun = draw17Port = drawOverrun = false;
     for (auto& c : tqRing) c = RowCmd();
     refreshEvent();
 }
@@ -1011,6 +1009,7 @@ void PPU::startRowCommand() {
     c.absClip1 = base + static_cast<int16_t>(memory[TQ_CLIP1] | (memory[TQ_CLIP1 + 1] << 8));
     c.blendMode = tileBlendMode;
     c.translucency = tileTranslucency;
+    c.pal = palSnapshot();
     // What the row's cells share (see RowCmd): the rows a tile writes, cut down to the clip window when there is one.
     c.r0 = c.absY; c.r1 = c.absY + 7;
     if (c.flags & TQ_F_CLIP) { c.r0 = std::max(c.r0, c.absClip0); c.r1 = std::min(c.r1, c.absClip1 - 1); }
@@ -1077,6 +1076,7 @@ void PPU::stepQueueEngine() {
         ch.blendMode = cmd.blendMode;
         ch.attrs = static_cast<uint8_t>(((w1 & TILE_ATTR_MASK & ~TILE_ATTR_CLIP) ^ cmd.xorAttrs) | cmd.orAttrs);
         ch.translucency = cmd.translucency;
+        ch.pal = cmd.pal;
         ch.absY = cmd.absY; ch.absClip0 = cmd.absClip0; ch.absClip1 = cmd.absClip1;
         tqAt = clk + 1 + TQ_DISPATCH_CYCLES;
     } else {
@@ -1097,6 +1097,7 @@ void PPU::startLineBlit() {
         BlitChannel& ch = blitChannels[i];
         if (ch.busy) continue;
         ch = BlitChannel();
+        ch.pal = palSnapshot();
         ch.kind = 1;
         ch.lineSrc = memory[LINE_PORT_SRC] | (memory[LINE_PORT_SRC + 1] << 8);
         ch.x = memory[LINE_PORT_X] | (memory[LINE_PORT_X + 1] << 8);
@@ -1128,7 +1129,7 @@ void PPU::executeLineBlit(const BlitChannel& ch) {
         // table lookups, two pixels to each byte read. The same stores, in the same order, as the loop below.
         uint16_t c16[16];
         uint8_t opq[16];
-        for (int k = 0; k < 16; k++) { c16[k] = Display::color32To16(palette16Expanded[k]); opq[k] = (palette16Expanded[k] & 0xFF) != 0; }
+        for (int k = 0; k < 16; k++) { c16[k] = Display::color32To16(ch.pal->p16[k]); opq[k] = (ch.pal->p16[k] & 0xFF) != 0; }
         for (int i = 0; i < count; i += 2) {
             const uint8_t pair = memory[static_cast<uint16_t>(ch.lineSrc + (i >> 1))];
             const unsigned hi = pair >> 4, lo = pair & 0x0F;
@@ -1139,7 +1140,7 @@ void PPU::executeLineBlit(const BlitChannel& ch) {
     }
     for (int i = 0; i < count; i++) {
         const uint8_t pair = memory[static_cast<uint16_t>(ch.lineSrc + (i >> 1))];
-        const uint32_t color = palette16Expanded[(i & 1) ? (pair & 0x0F) : (pair >> 4)];
+        const uint32_t color = ch.pal->p16[(i & 1) ? (pair & 0x0F) : (pair >> 4)];
         if ((color & 0xFF) == 0) continue;
         if (span != nullptr) {
             if (mode16) {
@@ -1166,6 +1167,7 @@ void PPU::startScaleBlit() {
         BlitChannel& ch = blitChannels[i];
         if (ch.busy) continue;
         ch = BlitChannel();
+        ch.pal = palSnapshot();
         ch.kind = 2;
         ch.lineSrc = word(SCALE_PORT_SRC);
         ch.sStride = word(SCALE_PORT_STRIDE);
@@ -1216,7 +1218,7 @@ void PPU::executeScaleBlit(const BlitChannel& ch) {
             const uint32_t u = static_cast<uint16_t>(ch.sU0 + i * du);
             const uint32_t col = u >> 8;
             const uint8_t pair = memory[static_cast<uint16_t>(rowSrc + (col >> 1))];
-            const uint32_t color = palette16Expanded[(col & 1) ? (pair & 0x0F) : (pair >> 4)];
+            const uint32_t color = ch.pal->p16[(col & 1) ? (pair & 0x0F) : (pair >> 4)];
             if ((color & 0xFF) == 0) continue;
             if (mode16) {
                 const uint16_t c16 = Display::color32To16(color);
@@ -1314,7 +1316,6 @@ void PPU::handleVOCWrite(uint16_t address, uint8_t value) {
                         tileTranslucency[1] = (byte2 >> 4) & 0x0F; // High nibble of byte 2
                         tileTranslucency[2] = byte3 & 0x0F;        // Low nibble of byte 3
                         tileTranslucency[3] = (byte3 >> 4) & 0x0F; // High nibble of byte 3
-                        dropTileLuts();
                     }
                 }
             }
@@ -1415,60 +1416,71 @@ void PPU::applyVOCReset() {
     // Don't reset VOC registers themselves (except the reset bit, which is cleared by caller)
 }
 
+void PPU::setGrayPalettes(PalSnap& p) {
+    for (int i = 0; i < 16; i++) {
+        const uint8_t gray = static_cast<uint8_t>((i << 4) | i);   // 0x00, 0x11, 0x22, ... 0xFF
+        p.p16[i] = expandPalette16(static_cast<uint16_t>(((gray >> 3) << 11) | ((gray >> 3) << 6) | ((gray >> 3) << 1) | 1));   // 16-bit BBGR, then the 32-bit form
+    }
+    for (int i = 0; i < 256; i++) p.p256[i] = static_cast<uint32_t>((i << 24) | (i << 16) | (i << 8) | 0xFF);   // 32-bit RGBA grayscale
+    p.dropLuts();
+}
+
+PPU::PalSnap& PPU::palMutable(unsigned bank) {
+    std::shared_ptr<PalSnap>& b = palBanks[bank % PAL_BANKS];
+    if (b.use_count() > 1) b = std::make_shared<PalSnap>(*b);   // a blit in flight holds this one: it keeps its colours, the program writes a copy
+    b->dropLuts();
+    return *b;
+}
+
 void PPU::loadPalette16() {
     // Load 16-color palette from memory address pointed to by DP
     uint16_t addr = registers[REG_DP];
+    PalSnap& pal = palMutable(effPalWrite());
 
     // Read 16 palette entries (16-bit format: BBGGGRRRRR-A). The address wraps at 16 bits like the PPU stack does
     // (a DP near $FFFF used to read past the end of `memory`).
     for (int i = 0; i < 16; i++) {
         uint8_t low = memory[(addr + i * 2) & 0xFFFF];
         uint8_t high = memory[(addr + i * 2 + 1) & 0xFFFF];
-        palette16[i] = (high << 8) | low;
+        pal.p16[i] = expandPalette16(static_cast<uint16_t>((high << 8) | low));
     }
-    refreshPalette16Expanded();
 }
 
-void PPU::refreshPalette16Expanded() {
-    for (int i = 0; i < 16; i++) {
-        palette16Expanded[i] = expandPalette16(palette16[i]);
-    }
-    dropTileLuts();
-}
-
-const PPU::TileLut& PPU::tileLut(uint8_t tileId) {
+const PPU::TileLut& PPU::tileLut(const PalSnap& pal, uint8_t tileId, uint8_t alpha) {
     const unsigned slot = tileId & 0x03;
-    TileLut& t = tileLutCache[slot];
-    if (!(tileLutValid & (1u << slot))) {
+    TileLut& t = pal.lut16[slot];
+    if (!(pal.lut16Valid & (1u << slot)) || pal.lut16Alpha[slot] != alpha) {
         for (int i = 0; i < 16; i++) {
-            t.c32[i] = applyTranslucency(palette16Expanded[i], tileId);
+            t.c32[i] = applyAlpha(pal.p16[i], alpha);
             t.c16[i] = Display::color32To16(t.c32[i]);
             t.opq[i] = (t.c32[i] & 0xFF) != 0;
         }
-        tileLutValid |= static_cast<uint8_t>(1u << slot);
+        pal.lut16Alpha[slot] = alpha;
+        pal.lut16Valid |= static_cast<uint8_t>(1u << slot);
     }
     return t;
 }
 
-const PPU::TileLut256* PPU::tileLut256(uint8_t tileId) {
+const PPU::TileLut256* PPU::tileLut256(const PalSnap& pal, uint8_t tileId, uint8_t alpha) {
     const unsigned slot = tileId & 0x03;
-    if (!(tileLut256Valid & (1u << slot))) {
-        if (tileLut256Warmup < LUT256_WARMUP_BLITS) { tileLut256Warmup++; return nullptr; }
-        TileLut256& t = tileLut256Cache[slot];
+    if (!(pal.lut256Valid & (1u << slot)) || pal.lut256Alpha[slot] != alpha) {
+        if (pal.lut256Warmup < LUT256_WARMUP_BLITS) { pal.lut256Warmup++; return nullptr; }
+        TileLut256& t = pal.lut256[slot];
         for (int i = 0; i < 256; i++) {
-            t.c32[i] = applyTranslucency(palette256[i], tileId);
+            t.c32[i] = applyAlpha(pal.p256[i], alpha);
             t.c16[i] = Display::color32To16(t.c32[i]);
             t.opq[i] = (t.c32[i] & 0xFF) != 0;
         }
-        tileLut256Valid |= static_cast<uint8_t>(1u << slot);
+        pal.lut256Alpha[slot] = alpha;
+        pal.lut256Valid |= static_cast<uint8_t>(1u << slot);
     }
-    return &tileLut256Cache[slot];
+    return &pal.lut256[slot];
 }
 
 void PPU::loadPalette256() {
     // Load 256-color palette from memory address pointed to by DP
     uint16_t addr = registers[REG_DP];
-    dropTileLuts();
+    PalSnap& pal = palMutable(effPalWrite());
 
     // 16-bit render mode: 256 entries of 16-bit BBGR like PALETTE16's (512 bytes), expanded to the 32-bit form the
     // blitters work in. 32-bit render mode: 256 entries of RRGGBBAA, b0=R first in memory (1024 bytes).
@@ -1477,7 +1489,7 @@ void PPU::loadPalette256() {
         for (int i = 0; i < 256; i++) {
             const uint8_t low = memory[(addr + i * 2) & 0xFFFF];
             const uint8_t high = memory[(addr + i * 2 + 1) & 0xFFFF];
-            palette256[i] = expandPalette16((high << 8) | low);
+            pal.p256[i] = expandPalette16(static_cast<uint16_t>((high << 8) | low));
         }
         return;
     }
@@ -1486,7 +1498,7 @@ void PPU::loadPalette256() {
         uint8_t b1 = memory[(addr + i * 4 + 1) & 0xFFFF];
         uint8_t b2 = memory[(addr + i * 4 + 2) & 0xFFFF];
         uint8_t b3 = memory[(addr + i * 4 + 3) & 0xFFFF];
-        palette256[i] = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3;
+        pal.p256[i] = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3;
     }
 }
 
@@ -1719,6 +1731,7 @@ void PPU::executeBlit(const BlitChannel& channel) {
     if (display == nullptr) return;
     if (channel.kind == 1) { executeLineBlit(channel); return; }
     if (channel.kind == 2) { executeScaleBlit(channel); return; }
+    if (channel.kind >= 3) { executeDraw(channel); return; }
 
     // x is signed (like the line blitter's), so a tile can hang off the left edge; the display clips it per pixel.
     const int x = static_cast<int16_t>(channel.x);
@@ -1763,8 +1776,10 @@ void PPU::executeBlit(const BlitChannel& channel) {
     // translucency depends only on the color, so the palette is translated once (see tileLut / tileLut256: 16 entries
     // for 4bpp, 256 for 8bpp once its palette has settled - until then 8bpp translates per pixel, below).
     if (channel.blendMode == 0) {
-        const TileLut* tl = is4bpp ? &tileLut(channel.tileId) : nullptr;
-        const TileLut256* t8 = is4bpp ? nullptr : tileLut256(channel.tileId);
+        const PalSnap& pal = *channel.pal;
+        const uint8_t tileAlpha = channel.translucency[channel.tileId & 0x03];
+        const TileLut* tl = is4bpp ? &tileLut(pal, channel.tileId, tileAlpha) : nullptr;
+        const TileLut256* t8 = is4bpp ? nullptr : tileLut256(pal, channel.tileId, tileAlpha);
         if (tl != nullptr || t8 != nullptr) {
             if (t0 >= t1) return;
             // Columns on the scanline: a tile hanging off an edge is clipped per pixel.
@@ -1808,13 +1823,13 @@ void PPU::executeBlit(const BlitChannel& channel) {
         uint32_t tc[256];
         const uint8_t* tile = tileStorage[channel.tileBank][channel.tileId].data();
         if (is4bpp) {
-            for (int i = 0; i < 16; i++) tc[i] = applyTranslucency(palette16Expanded[i], channel.tileId);
+            for (int i = 0; i < 16; i++) tc[i] = applyAlpha(channel.pal->p16[i], channel.translucency[channel.tileId & 0x03]);
         } else {   // only the colors this tile has: 64 pixels at most, of 256 entries
             bool seen[256] = {};
             for (int i = 0; i < 64; i++) {
                 if (seen[tile[i]]) continue;
                 seen[tile[i]] = true;
-                tc[tile[i]] = applyTranslucency(palette256[tile[i]], channel.tileId);
+                tc[tile[i]] = applyAlpha(channel.pal->p256[tile[i]], channel.translucency[channel.tileId & 0x03]);
             }
         }
         const uint8_t alpha = channel.translucency[channel.tileId & 0x03];
@@ -1838,14 +1853,14 @@ void PPU::executeBlit(const BlitChannel& channel) {
 
                 // Get 4-bit palette index (high nibble for even pixels, low nibble for odd)
                 uint8_t paletteIndex = (sx & 1) ? (pixelByte & 0x0F) : ((pixelByte >> 4) & 0x0F);
-                color = palette16Expanded[paletteIndex];
+                color = channel.pal->p16[paletteIndex];
             } else {
                 // 8bpp mode: 1 pixel per byte, 256-entry palette
-                color = palette256[tileStorage[channel.tileBank][channel.tileId][sy * 8 + sx]];
+                color = channel.pal->p256[tileStorage[channel.tileBank][channel.tileId][sy * 8 + sx]];
             }
 
-            // Apply translucency to the color
-            color = applyTranslucency(color, channel.tileId);
+            // Apply translucency to the color (the blit's own snapshot of it)
+            color = applyAlpha(color, channel.translucency[channel.tileId & 0x03]);
 
             // Transparent blits leave the framebuffer alone for alpha-0 pixels (blending included: no read-back)
             if (transparent && (color & 0xFF) == 0) continue;
@@ -1916,11 +1931,7 @@ void PPU::executeBlit(const BlitChannel& channel) {
     }
 }
 
-uint32_t PPU::applyTranslucency(uint32_t color, uint8_t tileIndex) {
-    // Get translucency value for this tile (last 4 tiles are tracked)
-    uint8_t tileSlot = tileIndex & 0x03;  // 0-3
-    uint8_t alpha = tileTranslucency[tileSlot];
-
+uint32_t PPU::applyAlpha(uint32_t color, uint8_t alpha) {
     // If fully opaque (15), return color as-is
     if (alpha == 0x0F) {
         return color;
@@ -1972,7 +1983,9 @@ uint64_t PPU::stateHash() const {
         h = fnvv(h, c.busy); h = fnvv(h, c.busy ? c.completeAt - clk : 0ull); h = fnvv(h, c.x); h = fnvv(h, c.y);
         h = fnvv(h, c.tileBank); h = fnvv(h, c.tileId); h = fnvv(h, c.tileMode); h = fnvv(h, c.blendMode); h = fnvv(h, c.attrs); h = fnvv(h, c.clipY0); h = fnvv(h, c.clipY1);
         h = fnv(h, c.translucency.data(), c.translucency.size());
+        if (c.busy && c.pal) { h = fnv(h, c.pal->p16.data(), sizeof(uint32_t) * c.pal->p16.size()); h = fnv(h, c.pal->p256.data(), sizeof(uint32_t) * c.pal->p256.size()); }
         h = fnvv(h, c.kind); h = fnvv(h, c.lineSrc); h = fnvv(h, c.lineCount);
+        if (c.kind >= 3) h = fnv(h, c.dw.data(), sizeof(uint16_t) * c.dw.size());   // a draw-engine launch's snapshot of its port
         if (c.kind == 2) { h = fnvv(h, c.sStride); h = fnvv(h, c.sU0); h = fnvv(h, c.sV0); h = fnvv(h, c.sDu); h = fnvv(h, c.sDv); h = fnvv(h, c.sW); h = fnvv(h, c.sH); h = fnvv(h, c.sClip0); h = fnvv(h, c.sClip1); }   // only a scaled blit has them
         h = fnvv(h, c.fromQueue); h = fnvv(h, c.absY); h = fnvv(h, c.absClip0); h = fnvv(h, c.absClip1);
         h = fnvv(h, c.rowLo); h = fnvv(h, c.rowHi); h = fnvv(h, c.colLo); h = fnvv(h, c.colHi);
@@ -1982,18 +1995,20 @@ uint64_t PPU::stateHash() const {
     h = fnvv(h, tqLate); h = fnvv(h, tqOverflow); h = fnvv(h, writeAhead);
     if (scalePort) h = fnvv(h, 0x5343414Cu);   // likewise the scaled blit port (rev 16), and its sticky bit
     if (scaleOverrun) h = fnvv(h, 0x4F564552u);
+    if (drawOverrun) h = fnvv(h, 0x44524F56u);
     if (mathPort) h = fnvv(h, 0x4D415448u);   // only when on: a machine that never turns it on hashes as it did before rev 15
     for (uint32_t i = 0; i < tqCount; i++) {
         const RowCmd& c = tqRing[(tqHead + i) % TQ_CAPACITY];
         h = fnvv(h, c.src); h = fnvv(h, c.count); h = fnvv(h, c.x); h = fnvv(h, c.flags); h = fnvv(h, c.next);
         h = fnvv(h, c.absY); h = fnvv(h, c.absClip0); h = fnvv(h, c.absClip1); h = fnvv(h, c.blendMode);
         h = fnv(h, c.translucency.data(), c.translucency.size());
+        if (c.pal) { h = fnv(h, c.pal->p16.data(), sizeof(uint32_t) * c.pal->p16.size()); h = fnv(h, c.pal->p256.data(), sizeof(uint32_t) * c.pal->p256.size()); }
     }
     h = fnvv(h, lastTileCompleteAt > clk ? lastTileCompleteAt - clk : 0ull);
     h = fnvv(h, lineOverrun);
     h = fnvv(h, busyBlitChannelCount);
-    h = fnv(h, palette16.data(), sizeof(uint16_t) * palette16.size());
-    h = fnv(h, palette256.data(), sizeof(uint32_t) * palette256.size());
+    for (const auto& b : palBanks) { h = fnv(h, b->p16.data(), sizeof(uint32_t) * b->p16.size()); h = fnv(h, b->p256.data(), sizeof(uint32_t) * b->p256.size()); }
+    h = fnvv(h, palWrite); h = fnvv(h, palRead); h = fnvv(h, draw17Port);
     h = fnv(h, tileTranslucency.data(), tileTranslucency.size());
     h = fnvv(h, tileBlendMode);
     h = fnvv(h, tileAttrs);

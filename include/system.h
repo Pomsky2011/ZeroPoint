@@ -144,8 +144,11 @@ public:
     // addresses are plain memory, so everything recorded on 13 or 14 replays.
     // Revision 16 added the scaled blit ($0230-$024B: a 4bpp bitmap stretched into a rectangle with a row clip, switched on by $0362 bit 2): off, those
     // addresses are plain memory too, so everything recorded on 13, 14 or 15 replays.
-    static constexpr uint32_t CORE_REVISION = 16;
-    static constexpr uint32_t MIN_COMPATIBLE_REVISION = 13;
+    // Revision 17 is a second deliberate break (v1.0.0 was not out): every blit now keeps the palette bank and translucency it was launched with (it used to read the live
+    // ones when it retired), there are eight palette banks selected by $0250 / $0252, and the divide window ($0254-$0264) and the affine blit, fill and line / triangle engines
+    // ($0270-$02D9, switched on by $0362 bit 3) were added. Nothing recorded on revision 16 or earlier replays (MIN_COMPATIBLE_REVISION = CORE_REVISION), and the rule restarts from 17.
+    static constexpr uint32_t CORE_REVISION = 17;
+    static constexpr uint32_t MIN_COMPATIBLE_REVISION = 17;
 
     // Load a real Boot ROM image (bank $E0) - e.g. ZPbootROM's bootrom.bin, or a demo that never hands
     // off to a cartridge at all. Call reset() afterward to actually jump into it. Without one, System

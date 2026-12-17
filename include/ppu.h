@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <array>
 #include <vector>
+#include <memory>
 
 namespace ZeroPoint {
 
@@ -300,6 +301,7 @@ private:
     // already lives. If every channel is busy when TILEDRAW issues, it waits
     // (re-executes each cycle) until one frees, and blits retire in issue
     // order - see opTILEDRAW and retireFront().
+    struct PalSnap;   // a palette bank (defined with the palette system below)
     struct BlitChannel {
         bool busy = false;
         uint64_t completeAt = 0;     // `clk` value at which this blit finishes (see runEvents)
@@ -309,9 +311,11 @@ private:
         uint8_t attrs = 0;           // TILE_ATTR_* snapshot at dispatch ($00FC bits 2-5)
         uint16_t clipY0 = 0, clipY1 = 0;   // TILE_ATTR_CLIP: only rows in [clipY0, clipY1) are written ($0204/$0206 at dispatch)
         std::array<uint8_t, 4> translucency{};   // tileTranslucency snapshot at dispatch
+        std::shared_ptr<const PalSnap> pal;      // the palette bank this blit reads, as it was when the blit was launched (released when it retires)
         // Line blits (channels NUM_BLIT_CHANNELS..): kind 1, x/y above are the destination pixel (x signed), the
         // source is `lineCount` 4bpp palette indices at PPU address `lineSrc`. See startLineBlit().
-        uint8_t kind = 0;            // 0 = tile blit, 1 = line blit, 2 = scaled blit (rev 16)
+        uint8_t kind = 0;            // 0 = tile blit, 1 = line blit, 2 = scaled blit (rev 16), 3 = affine, 4 = fill, 5 = line / triangle (rev 17)
+        std::array<uint16_t, 24> dw{};   // kinds 3-5: the launch port's words as they were at launch
         uint16_t lineSrc = 0, lineCount = 0;
         // Scaled blits (kind 2): x/y above are the destination's top left (signed), lineSrc the source's first byte. See startScaleBlit().
         uint16_t sStride = 0, sU0 = 0, sV0 = 0, sDu = 0, sDv = 0, sW = 0, sH = 0, sClip0 = 0, sClip1 = 0;
@@ -374,12 +378,30 @@ private:
     // The operands are ordinary PPU memory, so the results are pure functions of memory and the port has no state of its own (docs/ppu.md "Math port").
     static constexpr uint16_t MATH_A = 0x0220, MATH_B = 0x0222, MATH_LO = 0x0224, MATH_HI_S = 0x0226, MATH_HI_U = 0x0228,
                               MATH_ANGLE = 0x022A, MATH_SIN = 0x022C, MATH_COS = 0x022E, MATH_END = 0x022F;
-    static constexpr uint8_t TQ_MODE_WRITE_AHEAD = 0x01, TQ_MODE_MATH = 0x02, TQ_MODE_SCALE = 0x04;
+    static constexpr uint8_t TQ_MODE_WRITE_AHEAD = 0x01, TQ_MODE_MATH = 0x02, TQ_MODE_SCALE = 0x04, TQ_MODE_DRAW = 0x08;
     // Scaled blit port (rev 16; opt-in: $0362 bit 2, off = plain memory as on rev 13). Words at $0230-$024B, launched by a write to $0248 (docs/ppu.md "Scaled blit").
+    static constexpr uint16_t PAL_PORT_W = 0x0250, PAL_PORT_R = 0x0252;   // rev 17: the palette bank the loads go to / every launch reads (live with $0362 bit 3)
     static constexpr uint16_t SCALE_PORT_SRC = 0x0230, SCALE_PORT_STRIDE = 0x0232, SCALE_PORT_U0 = 0x0234, SCALE_PORT_V0 = 0x0236, SCALE_PORT_DU = 0x0238,
                               SCALE_PORT_DV = 0x023A, SCALE_PORT_X = 0x023C, SCALE_PORT_Y = 0x023E, SCALE_PORT_W = 0x0240, SCALE_PORT_H = 0x0242,
                               SCALE_PORT_CLIP0 = 0x0244, SCALE_PORT_CLIP1 = 0x0246, SCALE_PORT_GO = 0x0248, SCALE_PORT_STATUS = 0x024A;
     static constexpr uint16_t SCALE_MAX_W = 1024;          // the widest destination a launch takes (wider is cut to this)
+    // Divide (rev 17, in the math port: live with $0362 bit 1): write the 32-bit dividend and the 16-bit divisor, read the quotients and remainders back (docs/ppu.md "Divide").
+    static constexpr uint16_t DIV_NL = 0x0254, DIV_NH = 0x0256, DIV_D = 0x0258, DIV_UQ_LO = 0x025A, DIV_UQ_HI = 0x025C, DIV_UREM = 0x025E,
+                              DIV_SQ_LO = 0x0260, DIV_SQ_HI = 0x0262, DIV_SREM = 0x0264, DIV_END = 0x0265;
+    // The rev 17 draw engines (live with $0362 bit 3; off = plain memory). Each is a port of words that a write to its GO word snapshots into one of the four shared line channels,
+    // and each has a STATUS word (low nibble = busy channels, bit 7 = a launch was dropped, sticky, cleared by writing it). docs/ppu.md "Affine blit", "Fill", "Line and triangle".
+    static constexpr uint16_t AFF_PORT_SRC = 0x0270, AFF_PORT_GO = 0x029A, AFF_PORT_STATUS = 0x029C, AFF_PORT_END = 0x029D, AFF_WORDS = 21;   // SRC STRIDE U0 V0 DUDX DVDX DUDY DVDY (32-bit pairs) X Y W H FLAGS CLIP0 CLIP1
+    static constexpr uint16_t FILL_PORT_X = 0x02A0, FILL_PORT_GO = 0x02B6, FILL_PORT_STATUS = 0x02B8, FILL_PORT_END = 0x02B9, FILL_WORDS = 11;   // X Y W H C0 C1 (32-bit pairs) FLAGS CLIP0 CLIP1
+    static constexpr uint16_t TRI_PORT_FLAGS = 0x02C0, TRI_PORT_GO = 0x02D6, TRI_PORT_STATUS = 0x02D8, TRI_PORT_END = 0x02D9, TRI_WORDS = 11;   // FLAGS X0 Y0 X1 Y1 X2 Y2 COLOR (pair) CLIP0 CLIP1
+    static constexpr uint16_t AFF_MAX_W = 1024;
+    bool drawOverrun = false;                             // sticky: a draw-engine launch was dropped because all four line/scale/draw channels were busy
+    uint8_t drawStatus() const;
+    void startDraw(uint8_t kind, uint16_t first, unsigned nwords);   // snapshot the words at `first` into a free shared channel as `kind` (3 affine, 4 fill, 5 line/triangle)
+    void executeDraw(const BlitChannel& channel);
+    void executeAffine(const BlitChannel& channel);
+    void executeFill(const BlitChannel& channel);
+    void executeLineTri(const BlitChannel& channel);
+    uint8_t divPortByte(uint16_t address) const;
     static constexpr uint32_t TQ_CAPACITY = 128;          // cells pending across all queued rows
     static constexpr uint32_t TQ_DISPATCH_CYCLES = 8;     // hardware cost of reading a cell and dispatching it
     struct RowCmd {
@@ -388,6 +410,7 @@ private:
         int64_t absY = 0, absClip0 = 0, absClip1 = 0;
         uint8_t blendMode = 0;
         std::array<uint8_t, 4> translucency{};
+        std::shared_ptr<const PalSnap> pal;               // the palette bank at launch, handed to each cell's blit
         // What every cell of the row shares, worked out once when it is launched (derived, not hashed): the rows a cell
         // writes (the tile's eight cut down to the clip window - none at all makes the cell empty), what its blit costs,
         // and how the flags turn a cell's attribute word into the blit's attributes: (w1 & mask) ^ xorAttrs | orAttrs.
@@ -410,6 +433,7 @@ private:
     bool writeAhead = false;                              // $0362 bit 0: the $C000-$FFFF windows read open bus
     bool mathPort = false;                                // $0362 bit 1: the math port at $0220-$022F is live
     bool scalePort = false;                               // $0362 bit 2: the scaled blit port at $0230-$024B is live
+    bool draw17Port = false;                              // $0362 bit 3: the rev 17 ports ($0250-$02FF: palette selects, affine, fill, line/triangle) are live
     bool scaleOverrun = false;                            // sticky: a scaled launch was dropped because all four line/scale channels were busy
     uint8_t mathPortByte(uint16_t address) const;         // one byte of a result word (or, for A / B / ANGLE, what was written)
     void resetQueue();
@@ -439,34 +463,42 @@ private:
     // within a cycle.
     uint64_t lastTileCompleteAt = 0;   // completeAt of the newest tile blit: the next one retires strictly after it (issue order)
 
-    // Palette system
-    std::array<uint16_t, 16> palette16{};           // 16-color palette (16-bit BBGR format)
-    std::array<uint32_t, 256> palette256{};         // 256-color palette (32-bit RGBA format)
-    // expandPalette16(palette16[i]) precomputed for all 16 entries. The
-    // 4bpp TILEDRAW blit path (executeBlit) looks up this cache instead of
-    // recomputing the RGBA expansion per pixel - only 16 distinct palette
-    // entries exist, so a 64-pixel tile draw would otherwise redo the same
-    // ~16 expansions up to 4x each. Refreshed at every palette16 write site
-    // (reset(), CLRPALETTE, loadPalette16()) - see refreshPalette16Expanded().
-    std::array<uint32_t, 16> palette16Expanded{};
-    void refreshPalette16Expanded();
-    std::array<uint8_t, 4> tileTranslucency{};      // Translucency for last 4 tiles (4 bits each)
-    // applyTranslucency(palette16Expanded[i], tile) for the 16 entries, per translucency slot (tile & 3), in both the
-    // 32-bit form and the 16-bit one the framebuffer stores. Derived from palette16Expanded + tileTranslucency (not
-    // hashed): rebuilt lazily by tileLut(), dropped by dropTileLuts() wherever either of those changes.
+    // Palette system (rev 17): PAL_BANKS banks, each a 16-entry and a 256-entry palette in the 32-bit RGBA form the blitters work in. A bank is a refcounted snapshot: every blit
+    // takes the bank it reads (`palRead`) when it is LAUNCHED and keeps it until it retires, and a palette write to a bank a blit still holds copies the bank first
+    // (palMutable), so a blit sees the colours it was launched with whatever the program loads meanwhile - which is what lets a program change palette per row. The translucency
+    // (tileTranslucency) is snapshotted the same way (BlitChannel::translucency). PALETTE16 / PALETTE256 load into bank `palWrite`; both selects are ports at PAL_PORT_*
+    // and live only while the rev 17 port bit ($0362 bit 3) is on, else bank 0 is used.
+    static constexpr unsigned PAL_BANKS = 8;
+    // applyAlpha(palette entry, translucency slot value) for the entries of a palette, per translucency slot (tile & 3), in both the 32-bit form and the 16-bit one the
+    // framebuffer stores. Derived (not hashed), built lazily and tagged with the alpha it was built for, so a changed translucency simply misses.
     struct TileLut { uint32_t c32[16]; uint16_t c16[16]; uint8_t opq[16]; };   // opq: alpha != 0 (a transparent blit stores it)
-    std::array<TileLut, 4> tileLutCache{};
-    uint8_t tileLutValid = 0;                         // bit s: tileLutCache[s] is current
-    // The same for the 256-entry palette (8bpp tiles). A rebuild is 256 entries, more than one tile reads, so after a
-    // palette change the first few blits take the direct path and only a palette that stays put gets a table.
+    // The same for the 256-entry palette (8bpp tiles). A rebuild is 256 entries, more than one tile reads, so after a palette change the first few blits take the direct path
+    // and only a palette that stays put gets a table.
     struct TileLut256 { uint32_t c32[256]; uint16_t c16[256]; uint8_t opq[256]; };
-    std::array<TileLut256, 4> tileLut256Cache{};
-    uint8_t tileLut256Valid = 0;
-    uint8_t tileLut256Warmup = 0;                     // blits since the last change that did without a table
+    struct PalSnap {
+        std::array<uint32_t, 16> p16{};
+        std::array<uint32_t, 256> p256{};
+        mutable std::array<TileLut, 4> lut16{};
+        mutable std::array<uint8_t, 4> lut16Alpha{};
+        mutable uint8_t lut16Valid = 0;
+        mutable std::array<TileLut256, 4> lut256{};
+        mutable std::array<uint8_t, 4> lut256Alpha{};
+        mutable uint8_t lut256Valid = 0;
+        mutable uint8_t lut256Warmup = 0;                 // blits since the last change that did without a table
+        void dropLuts() { lut16Valid = 0; lut256Valid = 0; lut256Warmup = 0; }
+    };
     static constexpr uint8_t LUT256_WARMUP_BLITS = 2;
-    void dropTileLuts() { tileLutValid = 0; tileLut256Valid = 0; tileLut256Warmup = 0; }
-    const TileLut& tileLut(uint8_t tileId);
-    const TileLut256* tileLut256(uint8_t tileId);   // nullptr while the palette is still settling
+    std::array<std::shared_ptr<PalSnap>, PAL_BANKS> palBanks;
+    uint8_t palWrite = 0, palRead = 0;                    // the $0250 / $0252 selects (0..PAL_BANKS-1), whether or not the port bit is on
+    unsigned effPalWrite() const { return draw17Port ? palWrite : 0u; }
+    unsigned effPalRead() const { return draw17Port ? palRead : 0u; }
+    std::shared_ptr<const PalSnap> palSnapshot() const { return palBanks[effPalRead()]; }
+    static void setGrayPalettes(PalSnap& p);
+    PalSnap& palMutable(unsigned bank);                   // the bank for writing: copied first if a blit in flight holds it
+    static uint32_t applyAlpha(uint32_t color, uint8_t alpha);   // the translucency nibble applied to a colour's own alpha
+    const TileLut& tileLut(const PalSnap& pal, uint8_t tileId, uint8_t alpha);
+    const TileLut256* tileLut256(const PalSnap& pal, uint8_t tileId, uint8_t alpha);   // nullptr while the palette is still settling
+    std::array<uint8_t, 4> tileTranslucency{};      // Translucency for last 4 tiles (4 bits each)
     uint8_t tileBlendMode = 0;                       // Blend mode for tiles (0-3)
     uint8_t tileAttrs = 0;                            // TILE_ATTR_* in force, latched from $00FC by its own push flag ($00FD bit 4)
 
@@ -604,7 +636,6 @@ private:
     // Palette helper methods
     void loadPalette16();
     void loadPalette256();
-    uint32_t applyTranslucency(uint32_t color, uint8_t tileIndex);
 
     // Expand a 16-bit palette entry (BBBBBGGGGGRRRRR-A) to 32-bit RGBA,
     // shared by TILEDRAW's 16-color paths and the palette-indexed pixel-draw

@@ -29,12 +29,14 @@ it stopped doing so.** (Why replay can't silently drift: `docs/determinism-proof
 - `coreRevision`: `System::CORE_REVISION`. Bump it whenever a change to the emulation changes what a program computes.
   A core replays the revisions from `System::MIN_COMPATIBLE_REVISION` up to its own. Revision 13 stretched the raster (a scanline is
   4343 master cycles, not 340, so a frame is 1/60 s), which changes the cycle at which everything that watches the display happens, so
-  it replays only revision 13: a movie from an older or newer revision is refused (`--ignore-core-revision` to try anyway). (Revisions 11
+  it replays only revision 13 (until revision 17, below): a movie from an older or newer revision is refused (`--ignore-core-revision` to try anyway). (Revisions 11
   and 12 had added the dev unit and its faults, docs/exceptions.md, without changing a retail unit, and revision-10 movies still replayed on them.)
   Revision 14 added the cartridge's battery save RAM; a cartridge without it is the revision-13 machine, so 13 movies still replay
   (`MIN_COMPATIBLE_REVISION` stays 13) and a movie that carries a save must say revision 14.
   Revision 15 added the PPU math port (docs/ppu.md "Math port"), which is off until a program turns it on, so 13 and 14 movies still replay too.
   Revision 16 added the scaled blit (docs/ppu.md "Scaled blit"), off until a program turns it on too: movies from 13 to 15 replay.
+  Revision 17 is a second deliberate break: every blit now keeps the palette bank and translucency it was launched with instead of reading the live ones when it retires (docs/ppu.md
+  "Palette banks and launch-time snapshots"), and added palette banks, a divide and the affine / fill / line-triangle engines. It replays only revision 17; movies from 13 to 16 are refused.
   A movie that uses the dev unit or `serial` events must say revision 11 or later.
 
 Movie time keeps counting while a halted CPU freezes the machine, and across resets, so a reset event on a halted machine

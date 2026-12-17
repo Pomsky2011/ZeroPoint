@@ -392,6 +392,101 @@ same angle gives the same answer on the CPU and the PPU. Writes to the result ad
 The port is not a PPU "peripheral" with timing: it is combinational, so a program that polls it sees the result on the very next read. The CPU window reads it
 too (`$B0:0220-022F`), which the idle-poll skip treats as a port (not skippable). Test: `bin/test_ppu_math`.
 
+### Palette banks and launch-time snapshots (rev 17)
+
+There are **eight palette banks**, each a 16-entry and a 256-entry palette, and **every blit keeps the colours it was launched with**. Before rev 17 a blit read the live palette (and
+the live translucency) when it *retired*, which the queue makes unpredictable, so a program could not give two rows of one frame different palettes. Now the palette bank a launch reads
+(and the blend mode and translucency nibbles) are captured at the launch itself: `TILEDRAW`, a tile-row queue launch, the line blit, the scaled blit and the three draw engines below.
+Loading or selecting a palette afterwards changes nothing for a blit already launched, even one still held in the queue for rows that are not writable yet. That makes per-line palette
+and alpha effects ordinary: select a bank, launch, select the next bank, launch.
+
+**Opt-in with `$0362` bit 3** (the rev 17 port bit; OR it with the bits you want of 0-2). Off, which is what a reset or a program load restores, both selects below are plain memory and
+everything uses bank 0; the snapshot is always on.
+
+| Address | |
+|---------|-|
+| `$0250` | PALW: the bank `PALETTE16` / `PALETTE256` / `CLRPALETTE` load into (0-7; larger wraps) |
+| `$0252` | PALR: the bank every launch from now on reads (and the live pixel-draw port `$0104`) |
+
+A bank is loaded by pointing PALW at it and running the usual `PALETTE16` / `PALETTE256`; the load itself changes only that bank. The 16-entry and 256-entry palettes are separate
+(4bpp sources read the 16-entry one, 8bpp the 256-entry one) and a launch reads both from its bank. Test: `bin/test_palette_banks` (the gating, the banks, and a bank overwritten
+or reselected while blits of the line, scaled and queued kinds are in flight).
+
+### Divide (rev 17)
+
+The math port (`$0362` bit 1) has a divide window at `$0254-$0264`: write the 32-bit dividend (`$0254` low, `$0256` high) and the 16-bit divisor (`$0258`), read the results. Like the
+rest of the port it is combinational (read it on the next cycle) and has no state.
+
+| Address | | Meaning |
+|---------|-|---------|
+| `$0254`, `$0256` | write | the dividend N, 32 bit |
+| `$0258` | write | the divisor D, 16 bit |
+| `$025A`, `$025C` | read | unsigned quotient N / D, low and high word |
+| `$025E` | read | unsigned remainder |
+| `$0260`, `$0262` | read | signed quotient (N read as signed 32 bit, D as signed 16), truncated toward zero |
+| `$0264` | read | signed remainder (the dividend's sign) |
+
+D = 0: the unsigned quotient is `$FFFFFFFF` and the signed one `$7FFFFFFF` (or `$80000000` for a negative dividend); the remainder is the dividend's low word. -2^31 / -1 (which does not
+fit) gives `$7FFFFFFF` and 0. A perspective floor is `scale = K / (y - horizon)`: one write of `K << 8` and of the row distance, one read. Test: `bin/test_draw17`.
+
+### Draw engines (rev 17)
+
+Three more launch ports sit on the line blitter's four channels, like the scaled blit: a write to a port's GO word snapshots its words into a free channel, the pixels are written
+when the channel completes, launches retire in order after every earlier tile blit, and a launch with all four channels busy is dropped and sets the sticky bit 7 of the status word
+(`$029C`, `$02B8`, `$02D8` all read the same busy bits and the same sticky bit; writing any of them clears it). All live with `$0362` bit 3; off they are plain memory. They read the
+palette bank, blend mode and translucency of the moment they were launched (above), and the pixels land in the framebuffer's format (RGBA16 stores the 16-bit form of a colour). A
+pixel is written only inside the rows `[CLIP0, CLIP1)` (signed; `$8000`, `$7FFF` clips nothing), the screen (0-255 each way) and the rolling window, like every other blit. **BLEND**
+(a flag of each) blends the colour over what is there with the launch's blend mode and translucency slot 0 (RGBA16 only, as for tiles).
+
+#### Affine blit (`$0270`)
+
+A rectangle filled from a texture through a full 2x2 step, so it rotates, scales and flips. Words, little-endian; 32-bit values are a low word then a high word:
+
+| Address | |
+|---------|-|
+| `$0270` | SRC: PPU address of texel (0, 0) |
+| `$0272` | STRIDE: bytes per texture row |
+| `$0274`, `$0278`, `$027C`, `$0280`, `$0284`, `$0288` | U0, V0, DUDX, DVDX, DUDY, DVDY in that order: signed 32-bit 16.16 fixed point, each a low word then a high word |
+| `$028C`, `$028E` | X, Y: the rectangle's top left, signed |
+| `$0290`, `$0292` | W (cut to 1024), H |
+| `$0294` | FLAGS: bits 0-3 / 4-7 = log2 of the texture's width / height in texels; bit 8 CLAMP; bits 9-10 format; bit 11 BLEND |
+| `$0296`, `$0298` | CLIP0, CLIP1 |
+| `$029A` | write = launch; `$029C` = status |
+
+Destination pixel (i, j), counted from the rectangle's own top left (cutting it into row bands moves no texel), samples `u = U0 + i DUDX + j DUDY`, `v = V0 + i DVDX + j DVDY` (modulo
+2^32): column `floor(u)`, row `floor(v)` of the texture. Without CLAMP the coordinates wrap at the texture's size, so a texture tiles; with it, a sample outside the texture is not
+drawn (a sprite that rotates, a floor with an edge). Formats: 0 = 4bpp through the bank's 16-entry palette (high nibble first for an even column), 1 = 8bpp through the 256-entry
+palette, 2 = direct 16-bit BBGR words (alpha = bit 0), 3 = direct 32-bit RGBA (R first in memory). A texel with alpha 0 is not drawn. Addresses wrap at 64 KiB. Rotation by an angle
+t scales each step by cos t and sin t (the math port gives both): `DUDX = s cos t`, `DVDX = s sin t`, `DUDY = -s sin t`, `DVDY = s cos t`. Cost `12 + rows * W` cycles, as the
+scaled blit (which stays, as the cheap scale and flip path: 4bpp only, 8.8 steps, no rotation).
+
+#### Fill (`$02A0`)
+
+| Address | |
+|---------|-|
+| `$02A0`, `$02A2`, `$02A4`, `$02A6` | X, Y (signed), W (cut to 1024), H |
+| `$02A8`/`$02AA`, `$02AC`/`$02AE` | C0, C1: 32-bit RGBA (R in the top byte of the high word, A the low byte of the low word) |
+| `$02B0` | FLAGS: bits 0-1 gradient (0 solid, 1 vertical C0 top to C1 bottom, 2 horizontal, 3 diagonal top-left to bottom-right); bit 2 BLEND; bit 3 the colours are 16-bit BBGR words in their low word; bit 4 write colours with alpha 0 too (a pixel cleared), else they are skipped |
+| `$02B2`, `$02B4` | CLIP0, CLIP1 |
+| `$02B6` | write = launch; `$02B8` = status |
+
+Each channel of the gradient is `a + (b - a) k / (n - 1)` for step k of n, truncating toward zero. Cost `8 + rows * ceil(W / 4)`: a fill writes four pixels a cycle.
+
+#### Line and triangle (`$02C0`)
+
+| Address | |
+|---------|-|
+| `$02C0` | FLAGS: bits 0-1 = 0 line, 1 filled triangle (others draw nothing); bit 2 BLEND; bit 3 the colour is a 16-bit BBGR word; bit 4 write an alpha-0 colour too |
+| `$02C2`...`$02CC` | X0, Y0, X1, Y1, X2, Y2: signed |
+| `$02CE`, `$02D0` | COLOR: 32-bit RGBA |
+| `$02D2`, `$02D4` | CLIP0, CLIP1 |
+| `$02D6` | write = launch; `$02D8` = status |
+
+A line is Bresenham with both ends drawn and exactly `max(|dx|, |dy|) + 1` pixels; its error term starts at `dx - |dy|` and a tie steps both axes. A triangle takes pixel centres at the
+integers + 1/2, either winding, and draws a pixel exactly on an edge only when that is a top or a left edge, so two triangles sharing an edge never overdraw it or leave a gap (a quad is
+two triangles). Cost: a line `8 + pixels`, a triangle `12 + bounding-box rows * (1 + ceil(width / 2))`. Test for all three: `bin/test_draw17` (the ports off, every pixel of thousands of
+random launches in both render modes against an independent reference, exact timing, the channel pool and status, triangles by property, lines by property, 20,000 divisions).
+
 ### GBLS - Get Blank Status
 
 Returns blank status in specified register:

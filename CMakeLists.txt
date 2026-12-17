@@ -126,6 +126,7 @@ set(CORE_SOURCES
     src/rom.cpp
     src/dma.cpp
     src/ppu.cpp
+    src/ppu_draw.cpp
     src/ppu_jit.cpp
     src/apu.cpp
     src/apu_hle.cpp
@@ -490,6 +491,12 @@ set_target_properties(test_ppu_math PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_
 add_executable(test_scale_blit tools/test_scale_blit.cpp)
 target_link_libraries(test_scale_blit zeropoint_core)
 set_target_properties(test_scale_blit PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+add_executable(test_palette_banks tools/test_palette_banks.cpp)
+target_link_libraries(test_palette_banks zeropoint_core)
+set_target_properties(test_palette_banks PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+add_executable(test_draw17 tools/test_draw17.cpp)
+target_link_libraries(test_draw17 zeropoint_core)
+set_target_properties(test_draw17 PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 
 # Needs the layers microcode's generated headers from the sibling ZPdevtools checkout (CI only checks out this repo).
 if(EXISTS ${CMAKE_SOURCE_DIR}/../ZPdevtools/ucode/layers/zp_layers_window.h)
