@@ -5,6 +5,7 @@
 #include "ppu.h"
 #include "display.h"
 #include <algorithm>
+#include <cassert>
 #include <cstdlib>
 
 namespace ZeroPoint {
@@ -78,51 +79,138 @@ uint8_t PPU::drawStatus() const {
     return status;
 }
 
-void PPU::startDraw(uint8_t kind, uint16_t first, unsigned nwords) {
+// The local rows [lo, hi) (inside 0..256) a launch of `kind` with the port words `w` can write; empty when hi <= lo.
+bool PPU::drawRows(uint8_t kind, const uint16_t* w, int& lo, int& hi) {
+    switch (kind) {
+        case 1: lo = w[2]; hi = w[2] < 256 ? lo + 1 : lo; break;                                        // a line blit: row Y, unsigned
+        case 2: clipRows(static_cast<int16_t>(w[7]), w[9], w[10], w[11], lo, hi); break;                // scaled: Y, H, CLIP0, CLIP1
+        case 3: clipRows(static_cast<int16_t>(w[15]), w[17], w[19], w[20], lo, hi); break;
+        case 4: clipRows(static_cast<int16_t>(w[1]), w[3], w[9], w[10], lo, hi); break;
+        default: {
+            const int cmd = w[0] & 3;
+            const int y0 = static_cast<int16_t>(w[2]), y1 = static_cast<int16_t>(w[4]), y2 = static_cast<int16_t>(w[6]);
+            const int miny = cmd == 1 ? std::min({y0, y1, y2}) : std::min(y0, y1), maxy = cmd == 1 ? std::max({y0, y1, y2}) : std::max(y0, y1);
+            lo = std::max({miny, static_cast<int>(static_cast<int16_t>(w[9])), 0});
+            hi = std::min({maxy + 1, static_cast<int>(static_cast<int16_t>(w[10])), 256});
+            if (cmd > 1) hi = lo;
+        }
+    }
+    return hi > lo;
+}
+
+uint64_t PPU::drawCost(uint8_t kind, const uint16_t* w, int lo, int hi) {
+    const uint64_t rows = hi > lo ? static_cast<uint64_t>(hi - lo) : 0;
+    switch (kind) {
+        case 1: return 8 + static_cast<uint64_t>(w[3]);                                                  // CYC_LINE_BASE + one a pixel
+        case 2: return 8 + rows * std::min<uint16_t>(w[8], SCALE_MAX_W);                                 // CYC_SCALE_BASE + rows * W
+        case 3: return CYC_AFF_BASE + rows * std::min<uint16_t>(w[16], AFF_MAX_W);
+        case 4: return CYC_FILL_BASE + rows * ((std::min<uint16_t>(w[2], AFF_MAX_W) + 3u) / 4u);
+        default: {
+            const int x0 = static_cast<int16_t>(w[1]), y0 = static_cast<int16_t>(w[2]), x1 = static_cast<int16_t>(w[3]), y1 = static_cast<int16_t>(w[4]);
+            if ((w[0] & 3) == 0) return 8 + static_cast<uint64_t>(std::max(std::abs(x1 - x0), std::abs(y1 - y0)) + 1);
+            if ((w[0] & 3) != 1) return CYC_TRI_BASE;
+            const int x2 = static_cast<int16_t>(w[5]);
+            const int minx = std::max(std::min({x0, x1, x2}), 0), maxx = std::min(std::max({x0, x1, x2}), 255);
+            const uint64_t width = maxx >= minx ? static_cast<uint64_t>(maxx - minx + 1) : 0;
+            return CYC_TRI_BASE + rows * (1 + (width + 1) / 2);
+        }
+    }
+}
+
+void PPU::setupDrawChannel(BlitChannel& ch, uint8_t kind, const uint16_t* w) const {
+    ch.kind = kind;
+    if (kind == 1) { ch.lineSrc = w[0]; ch.x = w[1]; ch.y = w[2]; ch.lineCount = w[3]; }
+    else if (kind == 2) {
+        ch.lineSrc = w[0]; ch.sStride = w[1]; ch.sU0 = w[2]; ch.sV0 = w[3]; ch.sDu = w[4]; ch.sDv = w[5];
+        ch.x = w[6]; ch.y = w[7]; ch.sW = std::min<uint16_t>(w[8], SCALE_MAX_W); ch.sH = w[9]; ch.sClip0 = w[10]; ch.sClip1 = w[11];
+    } else for (unsigned k = 0; k < 24; k++) ch.dw[k] = w[k];
+}
+
+void PPU::goDraw(uint8_t kind, uint16_t first, unsigned nwords, uint8_t goValue) {
+    std::array<uint16_t, 24> w{};
+    for (unsigned k = 0; k < nwords; k++) w[k] = static_cast<uint16_t>(memory[first + 2 * k] | (memory[first + 2 * k + 1] << 8));
+    if (draw17Port && (goValue & 2)) { queueDraw(kind, w.data()); return; }
+    if (launchDrawNow(kind, w.data())) return;
+    if (kind == 1) lineOverrun = true; else if (kind == 2) scaleOverrun = true; else drawOverrun = true;
+}
+
+bool PPU::launchDrawNow(uint8_t kind, const uint16_t* w) {
+    // Snapshot the words into a free channel of the line blitter's four; the pixels are written when it completes. Launch order is retire order and a draw also waits for every
+    // earlier tile blit (so overlapping draws keep their z-order whatever they cost); the line blit alone keeps no order, as it never did.
     for (size_t i = NUM_BLIT_CHANNELS; i < blitChannels.size(); i++) {
         BlitChannel& ch = blitChannels[i];
         if (ch.busy) continue;
         ch = BlitChannel();
         ch.pal = palSnapshot();
-        ch.kind = kind;
         ch.blendMode = tileBlendMode;
         ch.translucency = tileTranslucency;
-        for (unsigned k = 0; k < nwords; k++) ch.dw[k] = static_cast<uint16_t>(memory[first + 2 * k] | (memory[first + 2 * k + 1] << 8));
-        const uint16_t* w = ch.dw.data();
-        uint64_t cost = 0;
-        if (kind == 3) {
-            int lo, hi; clipRows(static_cast<int16_t>(w[15]), w[17], w[19], w[20], lo, hi);
-            cost = CYC_AFF_BASE + static_cast<uint64_t>(hi > lo ? hi - lo : 0) * std::min<uint16_t>(w[16], AFF_MAX_W);
-        } else if (kind == 4) {
-            int lo, hi; clipRows(static_cast<int16_t>(w[1]), w[3], w[9], w[10], lo, hi);
-            cost = CYC_FILL_BASE + static_cast<uint64_t>(hi > lo ? hi - lo : 0) * ((std::min<uint16_t>(w[2], AFF_MAX_W) + 3u) / 4u);
-        } else {
-            const int x0 = static_cast<int16_t>(w[1]), y0 = static_cast<int16_t>(w[2]), x1 = static_cast<int16_t>(w[3]), y1 = static_cast<int16_t>(w[4]);
-            if ((w[0] & 3) == 0) {
-                cost = 8 + static_cast<uint64_t>(std::max(std::abs(x1 - x0), std::abs(y1 - y0)) + 1);
-            } else if ((w[0] & 3) == 1) {
-                const int x2 = static_cast<int16_t>(w[5]), y2 = static_cast<int16_t>(w[6]);
-                const int miny = std::min({y0, y1, y2}), maxy = std::max({y0, y1, y2});
-                const int minx = std::max(std::min({x0, x1, x2}), 0), maxx = std::min(std::max({x0, x1, x2}), 255);
-                const int lo = std::max({miny, static_cast<int>(static_cast<int16_t>(w[9])), 0});
-                const int hi = std::min({maxy + 1, static_cast<int>(static_cast<int16_t>(w[10])), 256});
-                const uint64_t rows = hi > lo ? static_cast<uint64_t>(hi - lo) : 0;
-                const uint64_t width = maxx >= minx ? static_cast<uint64_t>(maxx - minx + 1) : 0;
-                cost = CYC_TRI_BASE + rows * (1 + (width + 1) / 2);
-            } else {
-                cost = CYC_TRI_BASE;
-            }
-        }
+        setupDrawChannel(ch, kind, w);
+        int lo, hi; drawRows(kind, w, lo, hi);
+        const uint64_t cost = drawCost(kind, w, lo, hi);
         ch.busy = true;
         busyBlitChannelCount++;
-        // Retires in launch order and after every tile blit launched before it, like the scaled blit: overlapping draws keep their z-order whatever they cost.
-        ch.completeAt = std::max(clk + cost, lastTileCompleteAt + 1);
-        lastTileCompleteAt = ch.completeAt;
+        if (kind == 1) {
+            ch.completeAt = clk + cost;
+        } else {
+            ch.completeAt = std::max(clk + cost, lastTileCompleteAt + 1);
+            lastTileCompleteAt = ch.completeAt;
+        }
         flightInsert(ch.completeAt, static_cast<unsigned>(i));
         refreshEvent();
+        return true;
+    }
+    return false;
+}
+
+void PPU::queueDraw(uint8_t kind, const uint16_t* w) {
+    // The launch goes into the tile-row queue's ring (so it keeps program order with queued tile rows), with its rows made absolute from the frame word at $035E exactly as a
+    // queued tile row's are; it is dispatched when its last row is writable and a line channel is free, and the late bit is set if a row has left the window by the time it runs.
+    if (tqPending + 1 > TQ_CAPACITY) { tqOverflow = true; return; }
+    RowCmd& c = tqRing[(tqHead + tqCount) % TQ_CAPACITY];
+    c = RowCmd();
+    c.drawKind = kind;
+    c.count = 1;
+    for (unsigned k = 0; k < 24; k++) c.dw[k] = w[k];
+    const int64_t fro = display != nullptr ? display->getFrameRowOffset() : 0;
+    const int64_t hw = fro / VISIBLE_SCANLINES;
+    const int16_t ahead = static_cast<int16_t>(static_cast<uint16_t>(memory[TQ_FRAME] | (memory[TQ_FRAME + 1] << 8)) - static_cast<uint16_t>(hw & 0xFFFF));
+    c.absY = fro + static_cast<int64_t>(ahead) * VISIBLE_SCANLINES;
+    c.blendMode = tileBlendMode;
+    c.translucency = tileTranslucency;
+    c.pal = palSnapshot();
+    int lo, hi;
+    c.empty = !drawRows(kind, w, lo, hi);
+    c.r0 = c.absY + lo; c.r1 = c.absY + hi - 1;
+    c.blitCost = static_cast<uint32_t>(drawCost(kind, w, lo, hi));
+    if (tqPending == 0) tqAt = clk + 1;
+    tqCount++;
+    tqPending += 1;
+    refreshEvent();
+}
+
+int PPU::drawRowShift(const BlitChannel& ch) const {
+    return ch.fromQueue && display != nullptr ? static_cast<int>(ch.absY - display->getFrameRowOffset()) : 0;
+}
+
+void PPU::dispatchQueuedDraw(const RowCmd& cmd) {
+    for (size_t i = NUM_BLIT_CHANNELS; i < blitChannels.size(); i++) {
+        BlitChannel& ch = blitChannels[i];
+        if (ch.busy) continue;
+        ch = BlitChannel();
+        ch.pal = cmd.pal;
+        ch.blendMode = cmd.blendMode;
+        ch.translucency = cmd.translucency;
+        setupDrawChannel(ch, cmd.drawKind, cmd.dw.data());
+        ch.fromQueue = true;
+        ch.absY = cmd.absY;
+        ch.busy = true;
+        busyBlitChannelCount++;
+        ch.completeAt = std::max(clk + cmd.blitCost, lastTileCompleteAt + 1);
+        lastTileCompleteAt = ch.completeAt;
+        flightInsert(ch.completeAt, static_cast<unsigned>(i));
         return;
     }
-    drawOverrun = true;
+    assert(false && "a queued draw was dispatched with no line channel free");
 }
 
 void PPU::executeDraw(const BlitChannel& ch) {
@@ -180,9 +268,10 @@ void PPU::executeAffine(const BlitChannel& ch) {
     const unsigned fmt = (flags >> 9) & 3;
     const bool mode16 = display->getRenderMode() == RenderMode::RGBA16;
     const PalSnap& pal = *ch.pal;
+    const int shift = drawRowShift(ch);
     for (int r = lo; r < hi; r++) {
-        uint8_t* base = display->rowBase(r);
-        if (base == nullptr) continue;
+        uint8_t* base = display->rowBase(r + shift);
+        if (base == nullptr) { if (ch.fromQueue) tqLate = true; continue; }
         const int64_t j = r - y0;
         for (int i = i0; i < i1; i++) {
             const uint32_t u = static_cast<uint32_t>(u0 + i * dudx + j * dudy), v = static_cast<uint32_t>(v0 + i * dvdx + j * dvdy);
@@ -229,9 +318,10 @@ void PPU::executeFill(const BlitChannel& ch) {
     const unsigned grad = flags & 3;
     const bool blend = (flags & 4) != 0, writeClear = (flags & 16) != 0;
     const bool mode16 = display->getRenderMode() == RenderMode::RGBA16;
+    const int shift = drawRowShift(ch);
     for (int r = lo; r < hi; r++) {
-        uint8_t* base = display->rowBase(r);
-        if (base == nullptr) continue;
+        uint8_t* base = display->rowBase(r + shift);
+        if (base == nullptr) { if (ch.fromQueue) tqLate = true; continue; }
         const int j = r - y0;
         for (int i = i0; i < i1; i++) {
             uint32_t color = c0;
@@ -261,10 +351,11 @@ void PPU::executeLineTri(const BlitChannel& ch) {
     const bool mode16 = display->getRenderMode() == RenderMode::RGBA16;
     const int lo = std::max(static_cast<int>(static_cast<int16_t>(w[9])), 0), hi = std::min(static_cast<int>(static_cast<int16_t>(w[10])), 256);
     if (hi <= lo) return;
+    const int shift = drawRowShift(ch);
     auto plot = [&](int x, int y) {
         if (y < lo || y >= hi || x < 0 || x >= 256) return;
-        uint8_t* base = display->rowBase(y);
-        if (base == nullptr) return;
+        uint8_t* base = display->rowBase(y + shift);
+        if (base == nullptr) { if (ch.fromQueue) tqLate = true; return; }
         storePixel(*this, display, base, mode16, x, color, blend, ch.blendMode, ch.translucency[0], &PPU::blendColors);
     };
     int ax = static_cast<int16_t>(w[1]), ay = static_cast<int16_t>(w[2]);

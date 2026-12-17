@@ -378,7 +378,17 @@ void PPU::refreshEvent() {
     uint64_t ev = nFlight != 0 ? flight[0] >> 4 : UINT64_MAX;
     if (tqPending != 0 && !tqHeld) {
         uint64_t q = tqAt;
-        if (!tqRing[tqHead].empty && tileBusyMask == (1u << NUM_BLIT_CHANNELS) - 1) {
+        if (!tqRing[tqHead].empty && tqRing[tqHead].drawKind != 0) {
+            // A queued draw needs one of the four line channels: when they are all busy the look waits for the first of them to finish.
+            bool allBusy = true;
+            for (size_t k = NUM_BLIT_CHANNELS; k < blitChannels.size(); k++) allBusy = allBusy && blitChannels[k].busy;
+            if (allBusy) {
+                uint32_t i = 0;
+                while ((flight[i] & 15) < NUM_BLIT_CHANNELS) i++;
+                const uint64_t freeAt = flight[i] >> 4;
+                if (freeAt > q) q = freeAt;
+            }
+        } else if (!tqRing[tqHead].empty && tileBusyMask == (1u << NUM_BLIT_CHANNELS) - 1) {
             // No tile channel to dispatch onto: the look waits for the first one to finish.
             uint32_t i = 0;
             while ((flight[i] & 15) >= NUM_BLIT_CHANNELS) i++;
@@ -933,12 +943,12 @@ void PPU::handleMemoryWrite(uint16_t address, uint8_t value) {
 
     // Line-blit port: the other port words are plain memory the launch reads, so $0348 (the low byte of the
     // word a MOVDP stores) is the trigger; a write to $034A clears the sticky overrun flag.
-    if (address == LINE_PORT_GO) startLineBlit();
+    if (address == LINE_PORT_GO) goDraw(1, LINE_PORT_SRC, 4, draw17Port ? value : 1);
     if (address == LINE_PORT_STATUS) lineOverrun = false;
-    if (scalePort && address == SCALE_PORT_GO) startScaleBlit();
-    if (draw17Port && address == AFF_PORT_GO) startDraw(3, AFF_PORT_SRC, AFF_WORDS);
-    if (draw17Port && address == FILL_PORT_GO) startDraw(4, FILL_PORT_X, FILL_WORDS);
-    if (draw17Port && address == TRI_PORT_GO) startDraw(5, TRI_PORT_FLAGS, TRI_WORDS);
+    if (scalePort && address == SCALE_PORT_GO) goDraw(2, SCALE_PORT_SRC, 12, draw17Port ? value : 1);
+    if (draw17Port && address == AFF_PORT_GO) goDraw(3, AFF_PORT_SRC, AFF_WORDS, value);
+    if (draw17Port && address == FILL_PORT_GO) goDraw(4, FILL_PORT_X, FILL_WORDS, value);
+    if (draw17Port && address == TRI_PORT_GO) goDraw(5, TRI_PORT_FLAGS, TRI_WORDS, value);
     if (scalePort && address == SCALE_PORT_STATUS) scaleOverrun = false;
     if (draw17Port && (address == AFF_PORT_STATUS || address == FILL_PORT_STATUS || address == TRI_PORT_STATUS)) drawOverrun = false;
 
@@ -1033,6 +1043,10 @@ void PPU::stepQueueEngine() {
     RowCmd& cmd = tqRing[tqHead];
     if (!cmd.empty) {
         if (display != nullptr && !display->rowIsClear(cmd.r1)) { tqHeld = true; tqHeldRow = cmd.r1; return; }   // its slot is not free yet: hold
+        if (cmd.drawKind != 0) {
+            dispatchQueuedDraw(cmd);
+            tqAt = clk + 1 + TQ_DISPATCH_CYCLES;
+        } else {
         const uint32_t k = cmd.next;
         const uint32_t idx = (cmd.flags & TQ_F_FLIPX) ? cmd.count - 1u - k : k;
         const uint16_t addr = (cmd.flags & TQ_F_WRAP) ? static_cast<uint16_t>((cmd.src & 0xFF00) | ((cmd.src + 4 * idx) & 0x00FF))
@@ -1079,6 +1093,7 @@ void PPU::stepQueueEngine() {
         ch.pal = cmd.pal;
         ch.absY = cmd.absY; ch.absClip0 = cmd.absClip0; ch.absClip1 = cmd.absClip1;
         tqAt = clk + 1 + TQ_DISPATCH_CYCLES;
+        }
     } else {
         tqAt = clk + 1;   // an empty cell costs the cycle it is read in and nothing more
     }
@@ -1089,30 +1104,6 @@ void PPU::stepQueueEngine() {
     }
 }
 
-void PPU::startLineBlit() {
-    // Snapshot the port into a free line channel; the run is written when the channel completes, like a tile blit.
-    // All four busy: the launch is dropped and the sticky overrun flag set (a write has no way to stall the
-    // instruction that made it, and a program that paces its launches never sees this).
-    for (size_t i = NUM_BLIT_CHANNELS; i < blitChannels.size(); i++) {
-        BlitChannel& ch = blitChannels[i];
-        if (ch.busy) continue;
-        ch = BlitChannel();
-        ch.pal = palSnapshot();
-        ch.kind = 1;
-        ch.lineSrc = memory[LINE_PORT_SRC] | (memory[LINE_PORT_SRC + 1] << 8);
-        ch.x = memory[LINE_PORT_X] | (memory[LINE_PORT_X + 1] << 8);
-        ch.y = memory[LINE_PORT_Y] | (memory[LINE_PORT_Y + 1] << 8);
-        ch.lineCount = memory[LINE_PORT_COUNT] | (memory[LINE_PORT_COUNT + 1] << 8);
-        ch.busy = true;
-        busyBlitChannelCount++;
-        ch.completeAt = clk + CYC_LINE_BASE + static_cast<uint64_t>(ch.lineCount) * CYC_LINE_PX;
-        flightInsert(ch.completeAt, static_cast<unsigned>(i));
-        refreshEvent();
-        return;
-    }
-    lineOverrun = true;
-}
-
 void PPU::executeLineBlit(const BlitChannel& ch) {
     // `lineCount` 4bpp palette indices (high nibble first, like a tile row) from PPU memory at `lineSrc`, through
     // the live 16-colour palette, along row y from x (signed, so a run can start off the left edge). An entry
@@ -1120,8 +1111,9 @@ void PPU::executeLineBlit(const BlitChannel& ch) {
     // rolling window are dropped by the same checks the tile blitter uses.
     if (display == nullptr) return;
     const int x0 = static_cast<int16_t>(ch.x);
-    const int y = ch.y;
+    const int y = ch.y + drawRowShift(ch);
     const int count = ch.lineCount;
+    if (ch.fromQueue && ch.y < 256 && display->rowBase(y) == nullptr) tqLate = true;   // a queued line whose row had already left the window
     const bool mode16 = display->getRenderMode() == RenderMode::RGBA16;
     uint8_t* span = display->rowSpan(x0, y, count);
     if (span != nullptr && mode16 && count >= 16 && !referenceBlits) {
@@ -1159,40 +1151,6 @@ void PPU::executeLineBlit(const BlitChannel& ch) {
     }
 }
 
-void PPU::startScaleBlit() {
-    // Snapshot the port into a free line channel (the line blitter's four are shared). The pixels are written when the channel completes, 8 + one cycle per destination
-    // pixel of each row written (the rows of the rectangle inside the clip window and the screen; the width is cut to SCALE_MAX_W). All four busy: dropped, sticky bit 7.
-    auto word = [this](uint16_t a) { return static_cast<uint16_t>(memory[a] | (memory[a + 1] << 8)); };
-    for (size_t i = NUM_BLIT_CHANNELS; i < blitChannels.size(); i++) {
-        BlitChannel& ch = blitChannels[i];
-        if (ch.busy) continue;
-        ch = BlitChannel();
-        ch.pal = palSnapshot();
-        ch.kind = 2;
-        ch.lineSrc = word(SCALE_PORT_SRC);
-        ch.sStride = word(SCALE_PORT_STRIDE);
-        ch.sU0 = word(SCALE_PORT_U0); ch.sV0 = word(SCALE_PORT_V0);
-        ch.sDu = word(SCALE_PORT_DU); ch.sDv = word(SCALE_PORT_DV);
-        ch.x = word(SCALE_PORT_X); ch.y = word(SCALE_PORT_Y);
-        ch.sW = std::min<uint16_t>(word(SCALE_PORT_W), SCALE_MAX_W); ch.sH = word(SCALE_PORT_H);
-        ch.sClip0 = word(SCALE_PORT_CLIP0); ch.sClip1 = word(SCALE_PORT_CLIP1);
-        const int y0 = static_cast<int16_t>(ch.y);
-        const int lo = std::max({y0, static_cast<int>(static_cast<int16_t>(ch.sClip0)), 0});
-        const int hi = std::min({y0 + static_cast<int>(ch.sH), static_cast<int>(static_cast<int16_t>(ch.sClip1)), 256});
-        const uint64_t rows = hi > lo ? static_cast<uint64_t>(hi - lo) : 0;
-        ch.busy = true;
-        busyBlitChannelCount++;
-        // Retires in launch order, and after every tile blit launched before it (a later one retires after it): overlapping sprites keep their z-order whatever they cost,
-        // the same rule TILEDRAW follows. The line blitter keeps no order.
-        ch.completeAt = std::max(clk + CYC_SCALE_BASE + rows * ch.sW * CYC_SCALE_PX, lastTileCompleteAt + 1);
-        lastTileCompleteAt = ch.completeAt;
-        flightInsert(ch.completeAt, static_cast<unsigned>(i));
-        refreshEvent();
-        return;
-    }
-    scaleOverrun = true;
-}
-
 void PPU::executeScaleBlit(const BlitChannel& ch) {
     // The destination rectangle (x, y signed; sW wide, sH high) is filled from a 4bpp palette16 bitmap at lineSrc, sStride bytes a row. Destination pixel (i, j) reads the
     // texel at u = U0 + i DU, v = V0 + j DV (8.8, modulo 65536, so a bitmap wraps at 256 texels each way and a negative step flips): column u >> 8, row v >> 8, at byte
@@ -1208,9 +1166,10 @@ void PPU::executeScaleBlit(const BlitChannel& ch) {
     if (hi <= lo || i1 <= i0) return;
     const bool mode16 = display->getRenderMode() == RenderMode::RGBA16;
     const int du = static_cast<int16_t>(ch.sDu), dv = static_cast<int16_t>(ch.sDv);
+    const int shift = drawRowShift(ch);
     for (int r = lo; r < hi; r++) {
-        uint8_t* base = display->rowBase(r);
-        if (base == nullptr) continue;
+        uint8_t* base = display->rowBase(r + shift);
+        if (base == nullptr) { if (ch.fromQueue) tqLate = true; continue; }
         const int j = r - y0;
         const uint32_t v = static_cast<uint16_t>(ch.sV0 + j * dv);
         const uint32_t rowSrc = static_cast<uint32_t>(ch.lineSrc) + (v >> 8) * ch.sStride;
@@ -1729,9 +1688,17 @@ void PPU::executeBlit(const BlitChannel& channel) {
     // driven off a channel's snapshotted state (see TILEDRAW's dispatch
     // case) so it can complete long after the instruction that issued it.
     if (display == nullptr) return;
-    if (channel.kind == 1) { executeLineBlit(channel); return; }
-    if (channel.kind == 2) { executeScaleBlit(channel); return; }
-    if (channel.kind >= 3) { executeDraw(channel); return; }
+    if (channel.kind != 0) {   // a line-channel engine; a queued one writes absolute rows like a queued tile does
+        struct AbsRows {
+            Display* d;
+            AbsRows(Display* display, bool on) : d(on ? display : nullptr) { if (d) d->setAbsoluteRows(true); }
+            ~AbsRows() { if (d) d->setAbsoluteRows(false); }
+        } guard(display, channel.fromQueue);
+        if (channel.kind == 1) executeLineBlit(channel);
+        else if (channel.kind == 2) executeScaleBlit(channel);
+        else executeDraw(channel);
+        return;
+    }
 
     // x is signed (like the line blitter's), so a tile can hang off the left edge; the display clips it per pixel.
     const int x = static_cast<int16_t>(channel.x);
@@ -2002,6 +1969,8 @@ uint64_t PPU::stateHash() const {
         h = fnvv(h, c.src); h = fnvv(h, c.count); h = fnvv(h, c.x); h = fnvv(h, c.flags); h = fnvv(h, c.next);
         h = fnvv(h, c.absY); h = fnvv(h, c.absClip0); h = fnvv(h, c.absClip1); h = fnvv(h, c.blendMode);
         h = fnv(h, c.translucency.data(), c.translucency.size());
+        h = fnvv(h, c.drawKind);
+        if (c.drawKind != 0) h = fnv(h, c.dw.data(), sizeof(uint16_t) * c.dw.size());
         if (c.pal) { h = fnv(h, c.pal->p16.data(), sizeof(uint32_t) * c.pal->p16.size()); h = fnv(h, c.pal->p256.data(), sizeof(uint32_t) * c.pal->p256.size()); }
     }
     h = fnvv(h, lastTileCompleteAt > clk ? lastTileCompleteAt - clk : 0ull);

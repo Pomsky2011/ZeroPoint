@@ -302,6 +302,7 @@ private:
     // (re-executes each cycle) until one frees, and blits retire in issue
     // order - see opTILEDRAW and retireFront().
     struct PalSnap;   // a palette bank (defined with the palette system below)
+    struct RowCmd;    // a queued tile row or draw launch (defined with the tile-row queue below)
     struct BlitChannel {
         bool busy = false;
         uint64_t completeAt = 0;     // `clk` value at which this blit finishes (see runEvents)
@@ -396,7 +397,16 @@ private:
     static constexpr uint16_t AFF_MAX_W = 1024;
     bool drawOverrun = false;                             // sticky: a draw-engine launch was dropped because all four line/scale/draw channels were busy
     uint8_t drawStatus() const;
-    void startDraw(uint8_t kind, uint16_t first, unsigned nwords);   // snapshot the words at `first` into a free shared channel as `kind` (3 affine, 4 fill, 5 line/triangle)
+    // One entry for every launch of the line-channel engines (1 line blit, 2 scaled, 3 affine, 4 fill, 5 line / triangle): the port's words are read, then the launch runs now
+    // (GO = 1: a free channel or dropped) or, with the rev 17 port bit on and GO = 2, goes into the tile-row queue's ring and runs when its rows are writable.
+    void goDraw(uint8_t kind, uint16_t first, unsigned nwords, uint8_t goValue);
+    bool launchDrawNow(uint8_t kind, const uint16_t* w);                   // false: all four line channels busy
+    void queueDraw(uint8_t kind, const uint16_t* w);
+    void setupDrawChannel(BlitChannel& ch, uint8_t kind, const uint16_t* w) const;
+    static bool drawRows(uint8_t kind, const uint16_t* w, int& lo, int& hi);   // the local rows [lo, hi) of 0..256 a launch can write
+    static uint64_t drawCost(uint8_t kind, const uint16_t* w, int lo, int hi);
+    void dispatchQueuedDraw(const RowCmd& cmd);
+    int drawRowShift(const BlitChannel& ch) const;     // a queued launch's local rows are shifted into the display's absolute row space (0 for an immediate one)
     void executeDraw(const BlitChannel& channel);
     void executeAffine(const BlitChannel& channel);
     void executeFill(const BlitChannel& channel);
@@ -411,6 +421,10 @@ private:
         uint8_t blendMode = 0;
         std::array<uint8_t, 4> translucency{};
         std::shared_ptr<const PalSnap> pal;               // the palette bank at launch, handed to each cell's blit
+        // A queued draw-engine launch (rev 17, GO written with bit 1 set) instead of a row of tile cells: drawKind is the engine (1 line blit, 2 scaled, 3 affine, 4 fill, 5 line /
+        // triangle), dw the port's words as launched, absY the absolute row of the launch's local row 0 (r0 / r1 the rows it writes, blitCost its cost, as for a tile row).
+        uint8_t drawKind = 0;
+        std::array<uint16_t, 24> dw{};
         // What every cell of the row shares, worked out once when it is launched (derived, not hashed): the rows a cell
         // writes (the tile's eight cut down to the clip window - none at all makes the cell empty), what its blit costs,
         // and how the flags turn a cell's attribute word into the blit's attributes: (w1 & mask) ^ xorAttrs | orAttrs.
@@ -451,9 +465,7 @@ private:
     void revalidateHold();                                // the display may have moved since the last call: free a held cell it unblocked
     uint32_t finishTickMany(uint32_t total, uint32_t left, uint32_t stall, uint64_t now);
     uint8_t framebufferByte(uint16_t address) const;      // the raw rolling buffer, unaffected by writeAhead (blits read it back)
-    void startLineBlit();                       // the $0348 write: snapshot the port into a free line channel
     void executeLineBlit(const BlitChannel& channel);
-    void startScaleBlit();                      // the $0248 write (rev 16): snapshot the scaled port into a free line channel
     void executeScaleBlit(const BlitChannel& channel);
     // Count of currently-busy blitChannels entries, kept in lockstep with each ch.busy flip (a dispatch sets it,
     // retireFront() clears it on completion).

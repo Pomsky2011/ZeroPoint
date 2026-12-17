@@ -438,6 +438,22 @@ palette bank, blend mode and translucency of the moment they were launched (abov
 pixel is written only inside the rows `[CLIP0, CLIP1)` (signed; `$8000`, `$7FFF` clips nothing), the screen (0-255 each way) and the rolling window, like every other blit. **BLEND**
 (a flag of each) blends the colour over what is there with the launch's blend mode and translucency slot 0 (RGBA16 only, as for tiles).
 
+#### Queued launches
+
+The framebuffer is a rolling window of 16 rows (8 in RGBA32) around the beam, so an immediate launch only draws the rows that happen to be in it; the rest are dropped. A program that
+cannot race the beam (the CPU, or a microcode drawing a 3D scene) **queues** instead: with `$0362` bit 3 on, writing **2** to an engine's GO word (the line blit's `$0348`, the scaled
+blit's `$0248`, `$029A`, `$02B6`, `$02D6`) instead of 1 puts the launch into the tile-row queue's ring. It works the way a queued tile row does (docs/ppu.md "Tile-row queue"):
+
+- its rows are **absolute**: the frame word `$035E` names the frame it belongs to (read `$0366` for the hardware's own, add 1 for the next), and the launch's Y and clip rows are local to that frame;
+- it is **held** until its last row is writable, takes a line channel only when it runs (and waits for one if all four are busy), and runs in **queue order**, so a queued draw between two
+  queued tile rows lands between them, and a draw also retires after every earlier tile blit;
+- if a row has already left the window when it runs (the launch came too late) the sticky **late** bit (`$0364` bit 0) is set; a launch past the queue's capacity (128 pending, tile cells
+  and draws together, `$0360` reads the count) is dropped and sets the overflow bit (`$0364` bit 1).
+
+**A queued draw must fit the window**: all the rows it writes must be writable at once, so at most 16 rows in RGBA16 and 8 in RGBA32. Cut anything taller into bands with the clip rows (a
+launch writes the rows of the rectangle inside `[CLIP0, CLIP1)`; the texture position does not move when you clip). Test: `bin/test_draw_queue` (held until writable, every engine, order
+with tile rows, the late / overflow bits, the frame word including a draw that runs before the frame boundary, waiting for a busy channel, stepped vs batched).
+
 #### Affine blit (`$0270`)
 
 A rectangle filled from a texture through a full 2x2 step, so it rotates, scales and flips. Words, little-endian; 32-bit values are a low word then a high word:
