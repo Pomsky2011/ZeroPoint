@@ -194,6 +194,8 @@ bool System::cacheROM(const ROM& rom) {
     pendingRomData.assign(rom.getData(), rom.getData() + rom.getSize());
     cartridgeMapped = false;
     cpu.unmapSave();   // (a cartridge already on the bus must not keep pointing at bytes that are about to be reallocated)
+    if (rom.getAudioRomBanks()) apu.setAudioRom(rom.getAudioRom(), rom.getAudioRomBanks());   // its audio ROM comes with it (and survives every APU reset)
+    else apu.clearAudioRom();
     saveBytes.assign(rom.getSaveSize(), 0xFF);   // a new cartridge's SRAM is blank (erased: all $FF) until the host loads a .sav
 
     // Same "not mapped until reset()" deferral as pendingRomData - see the
@@ -267,6 +269,7 @@ void System::ejectCartridge() {
     idleDetect.drop(cpu);
     cpu.ejectCartridge();
     saveBytes.clear();   // the SRAM left with the cartridge (CPU only pointed at it, and has just unmapped it)
+    apu.clearAudioRom(); // and so did the audio ROM
     pendingRomData.clear();
     pendingSignedMetadata.clear();
     pendingTrailerVersion = 0;

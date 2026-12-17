@@ -21,6 +21,7 @@ APU::~APU() {
 void APU::reset() {
     memory.fill(0);
     arom.fill(0);
+    applyAudioRom();
     registers.fill(0);
 
     // A user-loaded internal BIOS (loadBIOS()) has no dedicated memory
@@ -80,6 +81,7 @@ void APU::resetMMP() {
         ch.loopAddress = 0;
         ch.oneShot = false;
         ch.sampleCache.clear();
+        ch.sampleBank = 0;
     }
 
     stream = StreamPort{};
@@ -99,6 +101,25 @@ void APU::loadROM(const uint8_t* data, size_t size, uint16_t address) {
         size_t copySize = std::min(size, MEMORY_SIZE - address);
         std::memcpy(&memory[address], data, copySize);
     }
+}
+
+void APU::applyAudioRom() {
+    const size_t banks = audioImage.size() / 12288;
+    for (size_t k = 0; k < banks && k < AROM_BANKS; k++)
+        std::memcpy(&arom[k * AROM_BANK_SIZE], &audioImage[k * 12288], 12288);
+}
+
+void APU::setAudioRom(const uint8_t* windows, size_t banks) {
+    arom.fill(0);
+    audioImage.assign(windows, windows + banks * 12288);
+    applyAudioRom();
+}
+
+void APU::clearAudioRom() {
+    if (audioImage.empty()) return;   // nothing was ever mapped: leave AROM exactly as it is
+    audioImage.clear();
+    arom.fill(0);
+    memory[0x0080] = 0;               // the bank register went with it
 }
 
 void APU::clearBIOS() {
@@ -183,6 +204,12 @@ void APU::writeByte(uint16_t address, uint8_t value) {
             writeStreamReg(address, value);
         }
 
+        // AROM bank register: $0080, live only with a cartridge audio ROM (a bank above the last is ignored and reads back the bank that stayed selected)
+        else if (address == 0x0080 && !audioImage.empty()) {
+            setROMBank(value);
+            memory[0x0080] = static_cast<uint8_t>(romBank);
+        }
+
         // STL address: $0050-$006F, 2 bytes per channel
         else if (address >= 0x0050 && address < 0x0070 && (address & 1) == 1) {
             int channel = (address - 0x0050) / 2;
@@ -200,6 +227,7 @@ void APU::writeByte(uint16_t address, uint8_t value) {
                     } else {
                         mmpChannels[channel].active = true;
                         mmpChannels[channel].samplePosition = 0;
+                        mmpChannels[channel].sampleBank = audioImage.empty() ? 0 : static_cast<uint8_t>(romBank);   // only meaningful (and only hashed) with an audio ROM
 
                         if (stlAddr >= STL_BASE && stlAddr < STL_BASE + STL_SIZE) {
                             mmpChannels[channel].sampleDataAddress = readWord(stlAddr);
@@ -238,6 +266,7 @@ void APU::setRegister(uint8_t reg, uint8_t value) {
 void APU::setROMBank(uint16_t bank) {
     if (bank < AROM_BANKS) {
         romBank = bank;
+        if (!audioImage.empty()) memory[0x0080] = static_cast<uint8_t>(bank);   // the register reads the selected bank back
     }
 }
 
@@ -1254,25 +1283,33 @@ int16_t APU::getMixedSampleRight() { return mixChannels(true);  }
 void APU::processChannel(int channel) {
     auto& ch = mmpChannels[channel];
 
-    // Load sample data from SST on first use
+    // Load sample data from SST on first use. With a cartridge audio ROM the sample table is $9000-$FFFF in one piece: the SST, then the AROM window,
+    // read from the bank that was selected when the channel started. Without one the table ends at $D000, as it always did.
+    const bool hasAudio = !audioImage.empty();
+    const uint32_t tableEnd = hasAudio ? 0x10000u : static_cast<uint32_t>(SST_BASE + SST_SIZE);
     if (ch.sampleCache.empty() &&
         ch.sampleDataAddress >= SST_BASE &&
-        ch.sampleDataAddress < SST_BASE + SST_SIZE) {
+        ch.sampleDataAddress < tableEnd) {
 
-        uint16_t blockAddr = ch.sampleDataAddress;
+        uint32_t blockAddr = ch.sampleDataAddress;
         bool finalBlock = false;
+        auto fetch = [&](uint32_t a) -> uint8_t {
+            if (a < AROM_BASE) return readByte(static_cast<uint16_t>(a));
+            const size_t off = static_cast<size_t>(ch.sampleBank) * AROM_BANK_SIZE + (a - AROM_BASE);
+            return off < AROM_SIZE ? arom[off] : 0;
+        };
 
-        while (!finalBlock && blockAddr < SST_BASE + SST_SIZE) {
+        while (!finalBlock && blockAddr < tableEnd) {
             // SST block header byte 1 = (Y << 4) | L, with L = ZW00 (sst.txt):
             // bit 3 (Z) = play to the end once then stop, bit 2 (W) = final
             // block of the sector. Z is only honoured on the final block.
-            uint8_t header1 = readByte(blockAddr + 1);
+            uint8_t header1 = fetch(blockAddr + 1);
             finalBlock = (header1 & 0x04) != 0;
             if (finalBlock)
                 ch.oneShot = (header1 & 0x08) != 0;
 
             for (int i = 0; i < 12; i++)
-                ch.sampleCache.push_back(readByte(blockAddr + 4 + i));
+                ch.sampleCache.push_back(fetch(blockAddr + 4 + i));
 
             blockAddr += 16;
         }
@@ -1305,6 +1342,7 @@ uint64_t APU::stateHash() const {
     auto mixv = [&mix](auto v) { mix(&v, sizeof v); };
     mix(memory.data(), memory.size());
     mix(arom.data(), arom.size());
+    if (!audioImage.empty()) mixv(audioImage.size());   // a cartridge audio ROM changes what the machine does, not just its AROM bytes
     mix(registers.data(), registers.size());
     mixv(pc); mixv(sp); mixv(rp); mixv(dp); mixv(db); mixv(flags); mixv(bf); mixv(romBank); mixv(ioBank);
     for (const LoopState& l : loops) { mixv(l.startAddress); mixv(l.endAddress); mixv(l.count); mixv(l.remaining); mixv(l.active); }
@@ -1316,6 +1354,7 @@ uint64_t APU::stateHash() const {
         mixv(c.pitch); mixv(c.volume); mixv(c.pan); mixv(c.reserved0); mixv(c.stlAddress); mixv(c.samplePosition);
         mixv(c.active); mixv(c.sampleDataAddress); mixv(c.loopAddress); mixv(c.oneShot);
         mixv(c.sampleCache.size()); mix(c.sampleCache.data(), c.sampleCache.size());
+        if (c.sampleBank != 0) mixv(c.sampleBank);   // only with an audio ROM: a machine without one hashes as it did before
     }
     mixv(stream.enable); mixv(stream.base); mixv(stream.size); mixv(stream.rd); mixv(stream.wr); mixv(stream.pitch);
     mixv(stream.volume); mixv(stream.frac); mixv(stream.prevL); mixv(stream.prevR); mixv(stream.havePrev);

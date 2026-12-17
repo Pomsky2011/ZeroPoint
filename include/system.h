@@ -147,7 +147,9 @@ public:
     // Revision 17 is a second deliberate break (v1.0.0 was not out): every blit now keeps the palette bank and translucency it was launched with (it used to read the live
     // ones when it retired), there are eight palette banks selected by $0250 / $0252, and the divide window ($0254-$0264) and the affine blit, fill and line / triangle engines
     // ($0270-$02D9, switched on by $0362 bit 3) were added. Nothing recorded on revision 16 or earlier replays (MIN_COMPATIBLE_REVISION = CORE_REVISION), and the rule restarts from 17.
-    static constexpr uint32_t CORE_REVISION = 17;
+    // Revision 18 added the cartridge audio ROM (header flags bit 1, rom.h): the mixer reads samples from $9000-$FFFF, the AROM window at the bank selected when a channel
+    // started, and the APU has a bank register ($0080). All of it exists only with an audio ROM, so everything recorded on 17 replays: MIN_COMPATIBLE_REVISION stays 17.
+    static constexpr uint32_t CORE_REVISION = 18;
     static constexpr uint32_t MIN_COMPATIBLE_REVISION = 17;
 
     // Load a real Boot ROM image (bank $E0) - e.g. ZPbootROM's bootrom.bin, or a demo that never hands

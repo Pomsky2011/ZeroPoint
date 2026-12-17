@@ -12,7 +12,7 @@ The .zpb format is the ROM file format for ZeroPoint console games. It contains 
 |--------|------|----------|---------------------------------------|
 | 0x00   | 4    | char[4]  | Magic number: "ZPB\0"                 |
 | 0x04   | 1    | uint8    | Format version (currently 1)          |
-| 0x05   | 1    | uint8    | Flags: bit 0 signed (zpbuild); bits 4-7 save-RAM size code (`512 << n` bytes, 0 = none; `cart-save.md`); other bits 0 |
+| 0x05   | 1    | uint8    | Flags: bit 0 signed (zpbuild); bit 1 audio ROM present (below); bits 4-7 save-RAM size code (`512 << n` bytes, 0 = none; `cart-save.md`); other bits 0 |
 | 0x06   | 2    | uint16   | Header size (64 bytes)                |
 | 0x08   | 4    | uint32   | ROM size in bytes                     |
 | 0x0C   | 4    | uint32   | Entry point address                   |
@@ -22,6 +22,14 @@ The .zpb format is the ROM file format for ZeroPoint console games. It contains 
 ### ROM Data
 
 Starting at offset 0x40 (64 bytes), the ROM data follows. This is loaded into the console's memory at address 0x000000.
+
+### Audio ROM (flags bit 1, revision 18)
+
+A cartridge can carry **audio ROM**, the sample data the APU's mixer reads from the banked AROM (`ZPdevtools/docs/apu/sst.md`). With flag bit 1 set, the last four bytes of the ROM data
+hold `n` (little endian, 1 to 18) and the `n * 12288` bytes before them are `n` windows of 12 KiB, back to back: window `k` is what AROM bank `k` shows at `$D000` of the APU's memory.
+Everything is inside the signed (and hashed) data, so the Boot ROM's verification covers it. The console copies the windows into the AROM when the cartridge goes in (or is swapped in) and
+again after every APU reset, since it is ROM, and drops them when the cartridge is pulled. A `n` of 0, above 18, or one that does not fit the data refuses the ROM. The CPU can still read
+the same bytes as ordinary ROM. `zplink --arom`, `zpbuild`; code `ROM::getAudioRom()`, `APU::setAudioRom()`; test `bin/test_apu_arom`.
 
 ## Memory Map
 

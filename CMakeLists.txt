@@ -500,6 +500,9 @@ set_target_properties(test_draw17 PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BI
 add_executable(test_draw_queue tools/test_draw_queue.cpp)
 target_link_libraries(test_draw_queue zeropoint_core)
 set_target_properties(test_draw_queue PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+add_executable(test_apu_arom tools/test_apu_arom.cpp)
+target_link_libraries(test_apu_arom zeropoint_core)
+set_target_properties(test_apu_arom PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 
 # Needs the layers microcode's generated headers from the sibling ZPdevtools checkout (CI only checks out this repo).
 if(EXISTS ${CMAKE_SOURCE_DIR}/../ZPdevtools/ucode/layers/zp_layers_window.h)

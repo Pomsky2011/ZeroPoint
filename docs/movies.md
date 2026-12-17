@@ -37,6 +37,7 @@ it stopped doing so.** (Why replay can't silently drift: `docs/determinism-proof
   Revision 16 added the scaled blit (docs/ppu.md "Scaled blit"), off until a program turns it on too: movies from 13 to 15 replay.
   Revision 17 is a second deliberate break: every blit now keeps the palette bank and translucency it was launched with instead of reading the live ones when it retires (docs/ppu.md
   "Palette banks and launch-time snapshots"), and added palette banks, a divide and the affine / fill / line-triangle engines. It replays only revision 17; movies from 13 to 16 are refused.
+  Revision 18 added the cartridge audio ROM (`docs/zpb-format.md` "Audio ROM"), which exists only on a cartridge that carries one: movies from 17 replay.
   A movie that uses the dev unit or `serial` events must say revision 11 or later.
 
 Movie time keeps counting while a halted CPU freezes the machine, and across resets, so a reset event on a halted machine

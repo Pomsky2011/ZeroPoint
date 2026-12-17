@@ -39,6 +39,8 @@ bool ROM::loadStream(std::istream& file) {
     errorMessage.clear();
     signedRom = false;
     saveSize = 0;
+    audioBanks = 0;
+    audioOffset = 0;
     std::memset(rawHeader, 0, sizeof(rawHeader));
     trailer.clear();
     trailerVersion = 0;
@@ -101,6 +103,19 @@ bool ROM::loadStream(std::istream& file) {
         setError("Failed to read ROM data");
         data.clear();
         return false;
+    }
+
+    // Audio ROM (header flags bit 1): the last n windows of the data, n in the last four bytes
+    if (header.flags & AUDIO_ROM_FLAG) {
+        const uint32_t n = header.romSize >= 4 ? static_cast<uint32_t>(data[header.romSize - 4]) | (static_cast<uint32_t>(data[header.romSize - 3]) << 8) |
+                                                    (static_cast<uint32_t>(data[header.romSize - 2]) << 16) | (static_cast<uint32_t>(data[header.romSize - 1]) << 24) : 0;
+        if (n == 0 || n > AUDIO_ROM_MAX_BANKS || header.romSize < 4 + n * AUDIO_ROM_WINDOW) {
+            setError("Invalid audio ROM: " + std::to_string(n) + " windows in a ROM of " + std::to_string(header.romSize) + " bytes");
+            data.clear();
+            return false;
+        }
+        audioBanks = n;
+        audioOffset = header.romSize - 4 - n * AUDIO_ROM_WINDOW;
     }
 
     if (header.version == 2) {

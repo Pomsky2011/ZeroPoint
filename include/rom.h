@@ -32,6 +32,12 @@ constexpr uint8_t SAVE_CODE_SHIFT = 4;
 constexpr uint8_t SAVE_CODE_MAX = 10;
 constexpr size_t saveSizeForCode(unsigned code) { return code == 0 ? 0 : size_t(512) << code; }
 
+// Cartridge audio ROM (docs/zpb-format.md "Audio ROM"): header flags bit 1. The last `n` x 12 KiB of the ROM data (n = 1..18) are the audio ROM, one 12 KiB window per
+// AROM bank, and the last four bytes of the data hold n (little endian). A ROM without the flag has none.
+constexpr uint8_t AUDIO_ROM_FLAG = 0x02;
+constexpr size_t AUDIO_ROM_WINDOW = 12288;
+constexpr size_t AUDIO_ROM_MAX_BANKS = 18;
+
 class ROM {
 public:
     ROM();
@@ -55,6 +61,9 @@ public:
     uint32_t getEntryPoint() const { return entryPoint; }
     // Bytes of battery SRAM the header asks for (0 = none).
     size_t getSaveSize() const { return saveSize; }
+    // The cartridge's audio ROM: `getAudioRomBanks()` windows of 12 KiB back to back (0 banks / nullptr = none). Points into the ROM data.
+    size_t getAudioRomBanks() const { return audioBanks; }
+    const uint8_t* getAudioRom() const { return audioBanks ? data.data() + audioOffset : nullptr; }
 
     // True for a version-2 (zpbuild-signed) ROM: a "ZPSG" trailer (32-byte
     // SHA-256 digest + 256-byte RSA-2048 signature) follows the payload on
@@ -103,6 +112,8 @@ private:
     std::string developer;
     uint32_t entryPoint;
     size_t saveSize = 0;
+    size_t audioBanks = 0;
+    size_t audioOffset = 0;
     std::string errorMessage;
     bool signedRom = false;
     uint8_t rawHeader[RAW_HEADER_SIZE] = {};

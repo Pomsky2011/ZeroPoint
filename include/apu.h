@@ -70,6 +70,13 @@ public:
     uint16_t getSP() const { return sp; }
     void setSP(uint16_t value) { sp = value; }
 
+    // The cartridge's audio ROM (rom.h AUDIO_ROM_FLAG): `banks` windows of 12 KiB, window k = what bank k shows at $D000. It is ROM, so it
+    // stays through reset() (re-applied after the zero fill, like a user BIOS) and leaves with clearAudioRom() (a yank). Only with one present
+    // does the bank register ($0080) exist and may a sample start at or run into $D000-$FFFF; without one the machine is bit-identical to revision 17.
+    void setAudioRom(const uint8_t* windows, size_t banks);
+    void clearAudioRom();
+    bool hasAudioRom() const { return !audioImage.empty(); }
+
     // Banking
     void setROMBank(uint16_t bank);
     void setIOBank(uint16_t bank);
@@ -221,6 +228,8 @@ private:
     // Core state
     std::array<uint8_t, MEMORY_SIZE> memory{};
     std::array<uint8_t, AROM_SIZE> arom{};
+    std::vector<uint8_t> audioImage;   // the cartridge's audio ROM windows, 12 KiB each; empty = none
+    void applyAudioRom();
     std::array<uint8_t, 256> registers{};  // Up to 256 general purpose registers
 
     // User-loaded internal BIOS payload (see loadBIOS()), reapplied at
@@ -323,6 +332,7 @@ private:
         uint16_t loopAddress = 0;     // STL loop word: sample index to wrap to (0 = whole sample)
         bool oneShot = false;         // Z bit of the final block: play to the end once, then stop
         std::vector<uint8_t> sampleCache;
+        uint8_t sampleBank = 0;       // the AROM bank selected when the channel started: where its blocks at $D000+ are read from
     };
 
     std::array<MMPChannel, 16> mmpChannels;
