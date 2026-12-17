@@ -34,7 +34,7 @@ constexpr uint64_t ENGINE_INIT_CYCLES = 4318;
 enum Op : uint8_t {
     OP_END = 0x00, OP_NOTE = 0x01, OP_PITCH = 0x02, OP_VOL = 0x03, OP_PAN = 0x04, OP_OFF = 0x05,
     OP_SET = 0x06, OP_POST = 0x07, OP_NOP = 0x08, OP_NOTEB = 0x0A, OP_MARK = 0x10, OP_REP = 0x11, OP_JUMP = 0x12,
-    OP_JZ = 0x13, OP_JEQ = 0x14, OP_WAIT = 0x15,
+    OP_JZ = 0x13, OP_JEQ = 0x14, OP_WAIT = 0x15, OP_LOOP = 0x16,
 };
 
 uint16_t clamp16(int v) { return v < 0 ? 0 : (v > 0xFFFF ? 0xFFFF : (uint16_t)v); }
@@ -161,7 +161,8 @@ bool APU::hleRunEvent() {
     uint16_t jump = 0;
     bool jumped = false;
 
-    if (op == OP_NOTEB && audioImage.empty()) {   // without an audio ROM $0A is what it was on revision 17: unknown, so END
+    // Without an audio ROM $0A is what it was on revision 17: unknown, so END. $16 likewise, and in a score that is not in the audio ROM.
+    if ((op == OP_NOTEB && audioImage.empty()) || (op == OP_LOOP && !hle.audioScore)) {
         for (int c = 0; c < 16; c++) hleStop(c);
         return false;
     }
@@ -259,6 +260,15 @@ bool APU::hleRunEvent() {
         const uint16_t hi = hleFetch() << 8;
         const uint16_t target = SCORE_BASE + (hi | hleFetch());
         if (memory[MAILBOX] == val) { jump = target; jumped = true; }
+        break;
+    }
+    case OP_LOOP: {
+        const uint8_t window = hleFetch();
+        const uint16_t hi = hleFetch() << 8;
+        jump = hi | hleFetch();
+        jumped = true;
+        hle.scoreBank = window;
+        hleSelectBank(window);
         break;
     }
     case OP_WAIT:
