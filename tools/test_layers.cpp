@@ -278,7 +278,12 @@ static void drawText(const Scene& s, std::vector<uint16_t>& frame) {
 }
 
 // z-order, bottom to top: sprites behind BG0, BG0, sprites between, BG1, sprites above, the text, the window layer
-static std::vector<uint16_t> reference(const Scene& s, const int sc[4]) {
+static bool g_banksOn = false;                 // per-band palette banks (ZPL_CTRL_PALBASE): g_bank[band] picks the palette g_bankPal[bank] (bank 0 = the scene's own)
+static int g_bank[32] = {0};
+static int g_palTable = 0;                     // which of the two reserved tables the CPU writes this time
+static uint16_t g_bankPal[8][256];
+
+static std::vector<uint16_t> referenceOne(const Scene& s, const int sc[4]) {
     std::vector<uint16_t> frame(256 * 256, 0);
     drawSprites(s, frame, 2);
     drawLayer(s, frame, 0, sc);
@@ -288,6 +293,24 @@ static std::vector<uint16_t> reference(const Scene& s, const int sc[4]) {
     drawText(s, frame);
     drawWindow(s, frame);
     return frame;
+}
+
+// A band's pixels depend on its own bank only (every launch of a band reads the bank selected for it), so the reference of a scene with banks is the plain
+// reference rendered once per bank in use, each band taken from the render of its own.
+static std::vector<uint16_t> reference(const Scene& s, const int sc[4]) {
+    if (!g_banksOn) return referenceOne(s, sc);
+    std::vector<uint16_t> out(256 * 256, 0);
+    bool done[8] = {false};
+    for (int b = 0; b < 32; b++) {
+        const int k = g_bank[b];
+        if (done[k]) continue;
+        done[k] = true;
+        Scene t = s;
+        if (k) std::memcpy(t.pal, g_bankPal[k], sizeof t.pal);
+        const std::vector<uint16_t> f = referenceOne(t, sc);
+        for (int bb = b; bb < 32; bb++) if (g_bank[bb] == k) std::memcpy(&out[bb * 8 * 256], &f[bb * 8 * 256], 8 * 256 * sizeof(uint16_t));
+    }
+    return out;
 }
 
 static void uploadTile(PPU& ppu, int bank, int id, const uint8_t* px) {
@@ -413,6 +436,11 @@ static void setControl(PPU& ppu, const int sc[4], int sprites) {
     w16(ppu, ZPL_CTRL_WINBASE, g_winBase);
     w16(ppu, ZPL_CTRL_L0MODE, static_cast<uint16_t>(g_mode[0]));
     w16(ppu, ZPL_CTRL_L1MODE, static_cast<uint16_t>(g_mode[1]));
+    {
+        const uint16_t tab = g_palTable ? 0x1D80 : ZPL_PALTAB;   // the reserved table, or one the CPU put in free PPU memory (the sprite cell area is only used up to ~240 B here)
+        for (int b = 0; b < 32; b++) w16(ppu, static_cast<uint16_t>(tab + 2 * b), static_cast<uint16_t>(g_bank[b]));
+        w16(ppu, ZPL_CTRL_PALBASE, g_banksOn ? tab : 0);
+    }
     for (int l = 1, end = g_nextBase + ZPL_FRAME_BLOCK; l >= 0; l--) {   // BG1's table is the topmost, BG0's just below it
         end -= static_cast<int>(tabBytes(l));
         if (g_mode[l] == 1) for (int i = 0; i < 256; i++) w16(ppu, static_cast<uint16_t>(end + 2 * i), g_tab[l][i]);
@@ -503,6 +531,7 @@ int main(int argc, char** argv) {
     } else { std::fprintf(stderr, "cannot read %s\n", argv[1]); return 1; }
     const bool verbose = std::getenv("LAYERS_VERBOSE") != nullptr;
     const bool textOnly = std::getenv("LAYERS_TEXTONLY") != nullptr;   // only the proportional text cases and their saturation
+    const bool banksOnly = std::getenv("LAYERS_BANKSONLY") != nullptr;   // only the palette bank cases
     const bool satOnly = std::getenv("LAYERS_SATONLY") != nullptr;   // only the shipped-budget saturation: for the --pad builds, whose code overruns the window tables
 
     std::mt19937 rng(seed);
@@ -533,7 +562,7 @@ int main(int argc, char** argv) {
         {"wide sprites, mostly off-screen, wrapping scroll",  {457, 301, 130, 509},  1, 6, 0, true},
         {"wide sprites, many",                                {3, 3, 5, 6},          1, 12, 0, true},
     };
-    if (!satOnly && !textOnly) {
+    if (!satOnly && !textOnly && !banksOnly) {
     for (const Case& c : cases) {
         unsigned dropped = 0;
         clearWindow(scene); loadWindow(sys, scene);
@@ -557,7 +586,7 @@ int main(int argc, char** argv) {
     }
     }
 
-    if (!satOnly && !textOnly) {
+    if (!satOnly && !textOnly && !banksOnly) {
     {   // the window layer: boxes of each kind over every scroll, with and without sprites (which it covers), against the per-pixel reference
         struct WinCase { const char* name; int sc[4]; int scene; int sprites; int sprBudget; unsigned long budget; };
         const WinCase wcases[] = {
@@ -602,6 +631,89 @@ int main(int argc, char** argv) {
         clearWindow(scene); loadWindow(sys, scene);
     }
     }
+
+    if (!satOnly && !textOnly) {   // palette banks (docs/ppu/layers.md "Palette banks"): the CPU loads banks 1-3 through the mailbox, a table picks one per band
+        std::printf("== palette banks\n");
+        g_banksOn = false;
+        setControl(ppu, zero, 0);                                               // RUN: the image load wiped the control block, a case's setControl is what normally starts the microcode
+        for (int f = 0; f < 4; f++) sys.runCycles(System::CYCLES_PER_FRAME);   // the microcode serves its mailbox from its first frame loop: let it start
+        if (verbose) std::printf("   [after warm-up: frames=%u PALREQ=%u RUN=%u EP=$%04X state=%d]\n", ppu.readMemory(ZPL_CTRL_FRAMES) | (ppu.readMemory(ZPL_CTRL_FRAMES + 1) << 8), ppu.readMemory(ZPL_CTRL_PALREQ), ppu.readMemory(ZPL_CTRL_RUN), ppu.getExecutionPointer(), static_cast<int>(ppu.getState()));
+        bool loaded = true;
+        for (int k = 1; k <= 3; k++) {
+            for (int i = 0; i < 256; i++) {
+                const uint16_t c = static_cast<uint16_t>(rng() & 0xFFFE);
+                g_bankPal[k][i] = (i % 16 == 0) ? c : (c | 1);
+            }
+            for (int i = 0; i < 256; i++) w16(ppu, ZPL_PAL + 2 * i, g_bankPal[k][i]);
+            w16(ppu, ZPL_CTRL_PALSRC, ZPL_PAL);
+            w16(ppu, ZPL_CTRL_PALREQ, static_cast<uint16_t>(k + 1));
+            int frames = 0;
+            while ((ppu.readMemory(ZPL_CTRL_PALREQ) | ppu.readMemory(ZPL_CTRL_PALREQ + 1)) != 0 && frames < 3) { sys.runCycles(System::CYCLES_PER_FRAME); frames++; }
+            if (frames >= 3) loaded = false;
+        }
+        std::printf("  %s: the mailbox served three bank loads, each acked within a frame\n", loaded ? "ok  " : "FAIL");
+        if (!loaded) failures++;
+        struct BankCase { const char* name; int sc[4]; int sprites; int window; int mapKind; int table; bool text; };
+        const BankCase bcases[] = {
+            {"banks: bands cycle through banks 0-3, BG only, fine scroll",   {3, 3, 5, 6},         0, 0, 0, 0, false},
+            {"banks: a random bank per band, BG only, wrapping scroll",      {457, 301, 130, 509}, 0, 0, 1, 0, false},
+            {"banks: sprites of every priority, random banks",               {3, 3, 5, 6},         1, 0, 1, 0, false},
+            {"banks: a table of the CPU's own, sprites, aligned scroll",             {0, 0, 0, 0},         1, 0, 1, 1, false},
+            {"banks: window boxes of all three kinds over sprites",          {3, 3, 5, 6},         1, 8, 1, 0, false},
+            {"banks: proportional text rows among sprites",                  {3, 3, 5, 6},         1, 0, 1, 1, true},
+            {"banks: one bank everywhere is that bank's palette",            {3, 3, 5, 6},         1, 0, 2, 0, false},
+        };
+        for (const BankCase& c : bcases) {
+            for (int b = 0; b < 32; b++) g_bank[b] = c.mapKind == 0 ? b % 4 : c.mapKind == 1 ? static_cast<int>(rng() % 4) : 2;
+            g_banksOn = true; g_palTable = c.table;
+            unsigned wdropped = 0, dropped = 0;
+            for (int tries = 0; tries < 60; tries++) {
+                g_budget = ZPL_BAND_BUDGET;
+                clearWindow(scene);
+                if (c.window) buildWindowScene(scene, rng, c.window);
+                wdropped = loadWindow(sys, scene);
+                scene.glyphs.clear();
+                addSprites(scene, rng, c.sprites ? 20 : 0, 40, c.text);
+                if (c.text) {
+                    std::vector<int> rows;
+                    while (static_cast<int>(rows.size()) < 4) { const int r = static_cast<int>(rng() % ZPL_BANDS); if (std::find(rows.begin(), rows.end(), r) == rows.end()) rows.push_back(r); }
+                    addText(scene, rng, rows, 30);
+                    g_textOver = 0;
+                }
+                dropped = loadSprites(sys, scene);
+                if (wdropped == 0 && dropped == 0) break;
+            }
+            setControl(ppu, c.sc, c.sprites);
+            for (int f = 0; f < 2; f++) sys.runCycles(System::CYCLES_PER_FRAME);
+            w16(ppu, 0x0364, 0);
+            int status = 0;
+            const int bad = runCase(sys, scene, c.sc, 3, verbose, &status);
+            const bool ok = bad == 0 && (status & 3) == 0 && dropped == 0 && wdropped == 0;
+            std::printf("  %s: %s (%d wrong pixels; late/overflow bits %d)\n", ok ? "ok  " : "FAIL", c.name, bad, status & 3);
+            if (!ok) failures++;
+            w16(ppu, 0x0364, 0);
+        }
+        // switched off again (PALBASE = 0): bank 0 everywhere, as if the feature did not exist
+        g_banksOn = false;
+        loadSprites(sys, scene);                                                // setControl flips to the other frame block: it has to hold this scene's sprites
+        setControl(ppu, bcases[0].sc, 1);
+        for (int f = 0; f < 2; f++) sys.runCycles(System::CYCLES_PER_FRAME);
+        w16(ppu, 0x0364, 0);
+        {
+            int status = 0;
+            const int bad = runCase(sys, scene, bcases[0].sc, 3, verbose, &status);
+            const bool ok = bad == 0 && (status & 3) == 0;
+            std::printf("  %s: banks off again: bank 0 everywhere (%d wrong pixels)\n", ok ? "ok  " : "FAIL", bad);
+            if (!ok) failures++;
+        }
+        w16(ppu, 0x0364, 0);
+        g_palTable = 0;
+        scene.glyphs.clear();
+        g_budget = ZPL_BAND_BUDGET;
+        clearWindow(scene); loadWindow(sys, scene);
+    }
+
+    if (banksOnly) { std::printf("%s\n", failures ? "FAILED" : "all ok"); return failures ? 1 : 0; }
 
     if (!satOnly) {   // proportional text (docs/ppu/layers.md "Text"): glyph records after the band's sprites, before the window, against the per-pixel reference
         struct TextCase { const char* name; int sc[4]; int sprites; int rows; int perRow; bool window; int over; };
