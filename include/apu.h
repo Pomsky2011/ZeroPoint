@@ -250,6 +250,7 @@ private:
         uint8_t wVol = 0, wPan = 0;
         uint8_t slideTicks[3] = {0, 0, 0};  // pitch, vol, pan
         int16_t slideDelta[3] = {0, 0, 0};
+        uint8_t bank = 0xFF;                // a NOTEB's AROM bank, written to $0080 right before its STL write (0xFF = none: nothing is written)
     };
     struct HleEngine {
         HleChannel ch[16];

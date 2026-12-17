@@ -1364,6 +1364,7 @@ uint64_t APU::stateHash() const {
     for (const HleChannel& c : hle.ch) {
         mixv(c.stl); mixv(c.pending); mixv(c.live); mixv(c.force); mixv(c.pitch); mixv(c.vol); mixv(c.pan);
         mixv(c.wPitch); mixv(c.wVol); mixv(c.wPan);
+        if (c.bank != 0xFF) mixv(c.bank);   // only a NOTEB sets it: every older score hashes as before
         for (int i = 0; i < 3; i++) { mixv(c.slideTicks[i]); mixv(c.slideDelta[i]); }
     }
     mixv(hle.ptr); mixv(hle.cnt); mixv(hle.waiting); mixv(hle.depth); mixv(hle.tick); mixv(hle.startCycle);

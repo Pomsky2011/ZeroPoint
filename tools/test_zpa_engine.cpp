@@ -57,6 +57,10 @@ struct Tracer {
             emit("vol", a - 0x20, v);
         } else if (a < 0x40) {
             emit("pan", a - 0x30, v);
+        } else if (a == 0x80) {                     // AROM bank register (revision 18): written right before the STL write of a NOTEB
+            char buf[64];
+            std::snprintf(buf, sizeof buf, "t%04d bank  %d", tick, v);
+            lines.push_back(buf);
         } else if (a >= 0x50 && a < 0x70) {         // STL address: low then high
             if (a & 1) emit("stl", (a - 0x50) / 2, (v << 8) | lo[a - 1]);
             else lo[a] = v;
@@ -117,7 +121,8 @@ int main(int argc, char** argv) {
     const size_t nstl = pack[6] | (pack[7] << 8);
     const size_t nsst = pack[8] | (pack[9] << 8);
     const size_t nscore = pack[10] | (pack[11] << 8);
-    if (pack.size() < 16 + nstl + nsst + nscore + 32) { std::fprintf(stderr, "truncated pack\n"); return 1; }
+    const size_t nwin = pack[12] | (pack[13] << 8);           // audio ROM windows after the BIOS header (the cartridge's audio ROM; 0 for every older pack)
+    if (pack.size() < 16 + nstl + nsst + nscore + 32 + nwin * 12288 || nwin > 18) { std::fprintf(stderr, "truncated pack\n"); return 1; }
 
     APU apu;
     Tracer tr;
@@ -125,6 +130,7 @@ int main(int argc, char** argv) {
     if (hle) apu.enableHLEBios(true);
     else apu.loadBIOS(bios.data(), bios.size());
     apu.reset();
+    if (nwin) apu.setAudioRom(pack.data() + 16 + nstl + nsst + nscore + 32, nwin);
 
     // The Boot ROM's upload: STL, SST, score, then the header with the magic last.
     const uint8_t* p = pack.data() + 16;

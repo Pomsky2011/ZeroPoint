@@ -33,7 +33,7 @@ constexpr uint64_t ENGINE_INIT_CYCLES = 4318;
 
 enum Op : uint8_t {
     OP_END = 0x00, OP_NOTE = 0x01, OP_PITCH = 0x02, OP_VOL = 0x03, OP_PAN = 0x04, OP_OFF = 0x05,
-    OP_SET = 0x06, OP_POST = 0x07, OP_NOP = 0x08, OP_MARK = 0x10, OP_REP = 0x11, OP_JUMP = 0x12,
+    OP_SET = 0x06, OP_POST = 0x07, OP_NOP = 0x08, OP_NOTEB = 0x0A, OP_MARK = 0x10, OP_REP = 0x11, OP_JUMP = 0x12,
     OP_JZ = 0x13, OP_JEQ = 0x14, OP_WAIT = 0x15,
 };
 
@@ -135,6 +135,7 @@ void APU::hleStop(int c) {
     HleChannel& ch = hle.ch[c];
     if (ch.stl || ch.pending) hleWrite16(0x50 + 2 * c, 0);
     ch.stl = ch.pending = 0;
+    ch.bank = 0xFF;
 }
 
 // Run the event at the pointer. Returns false on END (every channel silenced).
@@ -144,13 +145,15 @@ bool APU::hleRunEvent() {
     bool jumped = false;
 
     switch (op) {
-    case OP_NOTE: {
+    case OP_NOTE:
+    case OP_NOTEB: {
         const int c = hleFetch() & 15;
         const uint8_t idx = hleFetch();
         const uint16_t pitch = (hleFetch() << 8);
         const uint16_t pitchLo = hleFetch();
         const uint8_t vol = hleFetch(), pan = hleFetch();
         HleChannel& ch = hle.ch[c];
+        ch.bank = (op == OP_NOTEB) ? hleFetch() : 0xFF;
         for (int i = 0; i < 3; i++) ch.slideTicks[i] = 0;
         ch.pitch = pitch | pitchLo;
         ch.vol = vol << 8;
@@ -287,6 +290,7 @@ void APU::hleTick() {
         if (ch.pending) {
             ch.stl = ch.pending;
             ch.pending = 0;
+            if (ch.bank != 0xFF) { writeByte(0x0080, ch.bank); ch.bank = 0xFF; }   // the bank the note starts under, selected just before its STL write
             hleWrite16(0x50 + 2 * c, ch.stl);
         }
     }
