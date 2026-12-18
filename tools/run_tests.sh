@@ -74,6 +74,8 @@ if [ "$MODE" = all ]; then
     t fuzz_determinism_golden "$BIN/fuzz_determinism" "$LOG" --golden-check "$ZP/tools/determinism_golden.txt"
     t test_movie "$BIN/test_movie" "$LOG"
     t test_movie_cli sh "$ZP/tools/test_movie_cli.sh"
+    t test_soft_reset sh "$ZP/tools/test_soft_reset.sh"
+    t test_cart_slot sh "$ZP/tools/test_cart_slot.sh"
     echo "== save RAM"
     t test_save_cli sh "$ZP/tools/test_save_cli.sh"
     need "$GAME" "game_save" && t test_game_save "$BIN/test_game_save" none "$GAME" "$LOG/game_save"

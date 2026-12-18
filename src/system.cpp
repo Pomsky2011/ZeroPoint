@@ -87,7 +87,15 @@ System::~System() {
     stopVideoThread();
 }
 
-void System::reset() {
+void System::reset() { resetMachine(false); }
+
+// The reset button. A cartridge that says its NMI vector is a reset handler (rom.h NMI_RESET_FLAG) is reset like the hardware would: every chip resets, work RAM and save RAM
+// are kept, and then the CPU takes an NMI (which pushes onto the freshly reset stack and fetches the cartridge's vector), so the boot ROM never runs: no signature check, no
+// splash, no jingle. Under a real Boot ROM the CPU is at $E0:0000 and has executed nothing when the NMI is taken, so PB = $E0 reads the vector through the gated bus. Every
+// other cartridge keeps the old reset: the boot ROM runs again.
+void System::softReset() { resetMachine(romLoaded && cartridgeMapped && nmiResetCart); }
+
+void System::resetMachine(bool viaNmi) {
     cpu.reset();
     ppu.reset();
     apu.reset();
@@ -143,7 +151,8 @@ void System::reset() {
     // Boot ROM ($E0:0000), which verifies the cartridge and jumps to the entry
     // point recorded below itself. Without one, the HLE does that natively.
     if (romLoaded) {
-        if (!cpu.hasBootROM()) hleBootCartridge();
+        if (viaNmi) cpu.triggerNMI();
+        else if (!cpu.hasBootROM()) hleBootCartridge();
         std::cout << "System reset - Entry point: $" << std::hex
                   << (int)((entryPoint >> 16) & 0xFF) << ":" << (entryPoint & 0xFFFF)
                   << std::dec << "\n";
@@ -185,6 +194,7 @@ bool System::loadROMImage(const std::vector<uint8_t>& image) {
 bool System::cacheROM(const ROM& rom) {
     romTitle = rom.getTitle();
     romDeveloper = rom.getDeveloper();
+    nmiResetCart = rom.getNmiReset();
     entryPoint = rom.getEntryPoint();
 
     // Cache the cartridge bytes but don't map them into CPU memory yet -
@@ -277,6 +287,7 @@ void System::ejectCartridge() {
     pendingChunkCount = 0;
     cartridgeMapped = false;
     romLoaded = false;
+    nmiResetCart = false;
     entryPoint = 0;
     cartridgeDigest = 0;
     romTitle.clear();
@@ -1150,6 +1161,7 @@ constexpr uint32_t COST_ATAN = 1042;
 constexpr uint32_t COST_SQRT = 3902;
 constexpr uint32_t COST_HYPOT = 4011;
 constexpr uint32_t COST_RESERVED = 17;
+constexpr uint32_t COST_ENTER = 87;   // COP #$F8: the real ROM measures 94 CPU cycles from the reset button to the entry (tools/test_soft_reset.sh checks the two agree)
 constexpr uint32_t COST_PPU_LOAD_BASE = 216;   // fit of the real ROM: 648, 1800, 2375, 6981, 27705, 110613 cycles for 1, 4, 5, 16, 64, 256 pages
 constexpr uint32_t COST_PPU_LOAD_PER_PAGE = 432;
 // COP #$FF: the real thing hashes 16 KiB (~half a second), the whole point of HLE booting being
@@ -1181,19 +1193,33 @@ void System::hleBootCartridge() {
         }
     }
 
-    // The same side effects the real Boot ROM (and the old 35-byte stub) leave, so a cartridge can't
-    // tell them apart: a JMP-long trampoline in WRAM $80:0000-0003 and A/N/Z holding the entry
-    // point's bank byte. The PPU is idle and black, as after the real splash's hand-off.
+    enterCartridge();
+}
+
+// The same side effects the real Boot ROM (and the old 35-byte stub) leave, so a cartridge can't
+// tell them apart: a JMP-long trampoline in WRAM $80:0000-0003 and A/N/Z holding the entry
+// point's bank byte. The PPU is idle and black, as after the real splash's hand-off. The registers
+// are what a reset leaves (CPU::reset()), set one by one because this also runs from COP #$F8, in the
+// middle of a program (its cycle counter must go on).
+void System::enterCartridge() {
     uint8_t bank = (entryPoint >> 16) & 0xFF;
     cpu.writeByte(0x800000, 0x10);
     cpu.writeByte(0x800001, entryPoint & 0xFF);
     cpu.writeByte(0x800002, (entryPoint >> 8) & 0xFF);
     cpu.writeByte(0x800003, bank);
-    CPUFlags p = cpu.getFlags();
+    CPUFlags p;
+    p.M = true;   // 8-bit accumulator and index registers, interrupts off: as CPU::reset() leaves them
+    p.X = true;
+    p.I = true;
     p.N = (bank & 0x80) != 0;
     p.Z = bank == 0;
     cpu.setFlags(p);
     cpu.setA(bank);
+    cpu.setX(0);
+    cpu.setY(0);
+    cpu.setSP(0x01FF);
+    cpu.setD(0);
+    cpu.setDB(0);
     ppu.reset();
 
     cpu.setPC(entryPoint & 0xFFFF);
@@ -1216,8 +1242,9 @@ uint32_t System::hleService(uint8_t sig) {
         case 0xF5: cpu.setA(BootHLE::sqrt32(cpu.getA(), cpu.getX())); return COST_SQRT;
         case 0xF6: cpu.setA(BootHLE::hypot16(cpu.getX(), cpu.getY())); return COST_HYPOT;
         case 0xF7: return hlePPULoad();
+        case 0xF8: enterCartridge(); return COST_ENTER;   // never returns: the cartridge starts again (the reset button's NMI handler ends in it)
         case 0xFF: return hleVerifyChunk();
-        default: return COST_RESERVED;   // $F8-$FE: reserved, registers untouched
+        default: return COST_RESERVED;   // $F9-$FE: reserved, registers untouched
     }
 }
 
@@ -1278,7 +1305,7 @@ std::vector<std::pair<const char*, uint64_t>> System::hashParts(bool presentatio
         mixv(cpuCycleBudget); mixv(apuCycleBudget); mixv(audioSampleAccum); mixv(nextAudioCycle); mixv(devMode);
     })});
     out.push_back({"cartridge", part([&](auto mixv) {
-        mixv(romLoaded); mixv(cartridgeMapped); mixv(entryPoint); mixv(cartridgeDigest);
+        mixv(romLoaded); mixv(cartridgeMapped); mixv(entryPoint); mixv(cartridgeDigest); if (nmiResetCart) mixv(nmiResetCart);   // (only a flagged cartridge: every other hash is what it was)
         mixv(pendingTrailerVersion); mixv(pendingCodeSize); mixv(pendingChunkCount);
         mixv(pendingRomData.size()); mixv(pendingSignedMetadata.size());
     })});

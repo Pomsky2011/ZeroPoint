@@ -9,7 +9,8 @@ With no real Boot ROM loaded (the default), `System` does the Boot ROM's job nat
 | boot | `System::hleBootCartridge()` (reset) | verify the signature, then jump to the entry point |
 | COP #$F0-$F6 | `System::hleService`, `BootHLE::sinQ15`... | SIN/COS/SINCOS/ATAN2/ATAN/SQRT/HYPOT, bit-exact with `trig_model.py` |
 | COP #$F7 | `System::hlePPULoad` | reset PPU, copy A:X (Y pages) to PPU 0, start, A = 0 |
-| COP #$F8-$FE | `hleService` | return at once, registers untouched |
+| COP #$F8 | `System::enterCartridge` | enter the cartridge: PPU reset, the Work RAM trampoline, registers as a reset leaves them, PC at the entry point. The reset button's NMI handler ends in it (`zpb-format.md` "NMI reset") |
+| COP #$F9-$FE | `hleService` | return at once, registers untouched |
 | COP #$FF | `System::hleVerifyChunk` | BLAKE2s the v3 chunk in X against the manifest, mark it verified on a match |
 
 `COP` dispatch: `CPU::setServiceHook()`; `opCOP()` offers every signature to it before pushing anything, so a

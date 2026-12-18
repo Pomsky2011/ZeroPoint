@@ -107,7 +107,9 @@ public:
     //                    signature check - the running software has to cope; chunk gating starts all-unverified.
     //   ejectCartridge   a yank: the slot is empty (CPU::EMPTY_SLOT_EVEN/ODD on the bus) and the CART_ENTRY register
     //                    reads 0. The CPU keeps running whatever it was running.
-    //   softReset        the reset button: reset() - CPU/chips reset, work RAM kept, boot ROM runs again.
+    //   softReset        the reset button: CPU/chips reset, work RAM kept. A cartridge whose header sets NMI_RESET_FLAG (rom.h) then gets an NMI, whose handler is
+    //                    the cartridge's own ($00:FFFA; usually COP #$F8, which re-enters it as the Boot ROM does after the signature check); any other cartridge
+    //                    runs the boot ROM again, which verifies it and starts it.
     //   hardReset        a power cycle: every RAM/VRAM/chip register and the cartridge bus go back to the power-on
     //                    state (the cartridge stays in the slot), then boot as powerOn() does. A run that starts with
     //                    a hardReset() is state-identical to a fresh System (tools/test_cart_slot checks this).
@@ -127,7 +129,7 @@ public:
     bool setSave(const std::vector<uint8_t>& data) { return setSave(data.data(), data.size()); }
     bool saveDirty() const { return cpu.isSaveDirty(); }
     bool takeSaveDirty() { return cpu.takeSaveDirty(); }
-    void softReset() { reset(); }
+    void softReset();
     void hardReset();
     // Bump when a change to the emulation changes what any program computes (a movie pins this; docs/movies.md).
     // Revision 11 added the dev unit (host-only latch: debug serial UART, signature checks always pass); with it off the
@@ -149,8 +151,10 @@ public:
     // ($0270-$02D9, switched on by $0362 bit 3) were added. Nothing recorded on revision 16 or earlier replays (MIN_COMPATIBLE_REVISION = CORE_REVISION), and the rule restarts from 17.
     // Revision 18 added the cartridge audio ROM (header flags bit 1, rom.h): the mixer reads samples from $9000-$FFFF, the AROM window at the bank selected when a channel
     // started, and the APU has a bank register ($0080). All of it exists only with an audio ROM, so everything recorded on 17 replays: MIN_COMPATIBLE_REVISION stays 17.
-    static constexpr uint32_t CORE_REVISION = 18;
-    static constexpr uint32_t MIN_COMPATIBLE_REVISION = 17;
+    // Revision 19 is a third deliberate break: the reset button (softReset) gives a cartridge whose header sets NMI_RESET_FLAG an NMI instead of running the Boot ROM again, and COP #$F8
+    // became "enter the cartridge" (it returned at once). Nothing recorded on revision 18 or earlier replays (MIN_COMPATIBLE_REVISION = CORE_REVISION), and the rule restarts from 19.
+    static constexpr uint32_t CORE_REVISION = 19;
+    static constexpr uint32_t MIN_COMPATIBLE_REVISION = 19;
 
     // Load a real Boot ROM image (bank $E0) - e.g. ZPbootROM's bootrom.bin, or a demo that never hands
     // off to a cartridge at all. Call reset() afterward to actually jump into it. Without one, System
@@ -347,6 +351,9 @@ private:
     uint32_t hlePPULoad();
     uint32_t hleVerifyChunk();
     void hleBootCartridge();   // reset() with a cartridge mapped: verify, then jump to the entry point
+    void resetMachine(bool viaNmi);   // reset(), and with viaNmi the cartridge's NMI rather than the boot ROM's start
+    void enterCartridge();     // what the Boot ROM does after the signature check, and COP #$F8: the trampoline, the registers as a reset leaves them, the PPU idle, PC at the entry point
+    bool nmiResetCart = false; // the cartridge's header sets NMI_RESET_FLAG
     // The native boot has no exception entries (docs/exceptions.md): a cartridge that sends a vector to $E0:0048-$E0:005B
     // lands on unmapped memory and halts. This says so once, on stderr (host-side only: no machine state).
     void reportHleException();

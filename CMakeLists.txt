@@ -401,6 +401,10 @@ target_link_libraries(test_movie zeropoint_core)
 add_executable(test_cart_slot tools/test_cart_slot.cpp)
 target_link_libraries(test_cart_slot zeropoint_core)
 
+# The reset button as an NMI into the cartridge, with real built carts under the HLE and the real Boot ROM (tools/test_soft_reset.sh)
+add_executable(test_soft_reset tools/test_soft_reset.cpp)
+target_link_libraries(test_soft_reset zeropoint_core)
+
 # Cartridge battery SRAM: header size code, banks $C0-$C7 mirroring, dirty flag, resets/yank/swap (docs/cart-save.md)
 add_executable(test_cart_save tools/test_cart_save.cpp)
 target_link_libraries(test_cart_save zeropoint_core)
@@ -696,6 +700,9 @@ set_target_properties(test_movie PROPERTIES
 )
 
 set_target_properties(test_cart_slot PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin
+)
+set_target_properties(test_soft_reset PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin
 )
 set_target_properties(test_cart_save PROPERTIES

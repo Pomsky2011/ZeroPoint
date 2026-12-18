@@ -8,6 +8,9 @@ Every exception vector is still read from the **cartridge**: `$00:FFE4` COP, `$0
 `$00:FFFE` IRQ ([interrupts](../../ZPdevtools/docs/cpu/interrupts.md)). The CPU does not route anything to the Boot ROM by itself,
 retail or dev, so a program's own handlers work exactly as before. (One exception, dev unit only, in [Faults](#faults).)
 
+**The NMI is the reset button** for a cartridge whose header sets the NMI reset flag (revision 19, [zpb-format.md](zpb-format.md) "NMI reset"): its `$00:FFFA` handler runs on a soft reset,
+and ends in `COP #$F8` to start the cartridge again. A cartridge that points its NMI vector at the Boot ROM's NMI entry below (which locks on a retail unit) should not set the flag.
+
 What the Boot ROM adds is a table of **entry points** at fixed addresses. A cartridge that wants the Boot ROM's behaviour points
 a vector at a one-line stub that jumps there:
 

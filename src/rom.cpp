@@ -40,6 +40,7 @@ bool ROM::loadStream(std::istream& file) {
     signedRom = false;
     saveSize = 0;
     audioBanks = 0;
+    nmiReset = false;
     audioOffset = 0;
     std::memset(rawHeader, 0, sizeof(rawHeader));
     trailer.clear();
@@ -104,6 +105,8 @@ bool ROM::loadStream(std::istream& file) {
         data.clear();
         return false;
     }
+
+    nmiReset = (header.flags & NMI_RESET_FLAG) != 0;
 
     // Audio ROM (header flags bit 1): the last n windows of the data, n in the last four bytes
     if (header.flags & AUDIO_ROM_FLAG) {

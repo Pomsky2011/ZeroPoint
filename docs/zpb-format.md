@@ -12,7 +12,7 @@ The .zpb format is the ROM file format for ZeroPoint console games. It contains 
 |--------|------|----------|---------------------------------------|
 | 0x00   | 4    | char[4]  | Magic number: "ZPB\0"                 |
 | 0x04   | 1    | uint8    | Format version (currently 1)          |
-| 0x05   | 1    | uint8    | Flags: bit 0 signed (zpbuild); bit 1 audio ROM present (below); bits 4-7 save-RAM size code (`512 << n` bytes, 0 = none; `cart-save.md`); other bits 0 |
+| 0x05   | 1    | uint8    | Flags: bit 0 signed (zpbuild); bit 1 audio ROM present (below); bit 2 NMI reset (below); bits 4-7 save-RAM size code (`512 << n` bytes, 0 = none; `cart-save.md`); other bits 0 |
 | 0x06   | 2    | uint16   | Header size (64 bytes)                |
 | 0x08   | 4    | uint32   | ROM size in bytes                     |
 | 0x0C   | 4    | uint32   | Entry point address                   |
@@ -30,6 +30,21 @@ hold `n` (little endian, 1 to 18) and the `n * 12288` bytes before them are `n` 
 Everything is inside the signed (and hashed) data, so the Boot ROM's verification covers it. The console copies the windows into the AROM when the cartridge goes in (or is swapped in) and
 again after every APU reset, since it is ROM, and drops them when the cartridge is pulled. A `n` of 0, above 18, or one that does not fit the data refuses the ROM. The CPU can still read
 the same bytes as ordinary ROM. `zplink --arom`, `zpbuild`; code `ROM::getAudioRom()`, `APU::setAudioRom()`; test `bin/test_apu_arom`.
+
+### NMI reset (flags bit 2, revision 19)
+
+The console's reset button (`System::softReset()`) used to run the Boot ROM again. With flag bit 2 set it does what the hardware would: every chip resets (work RAM and save RAM are kept),
+then the CPU takes an **NMI**, whose handler is the cartridge's own, at `$00:FFFA`. The Boot ROM never runs, so there is no signature check, no splash and no jingle. A handler can do
+what it likes first (save state, show a screen); to reset the game it ends in **`COP #$F8`**, the Boot ROM service "enter the cartridge", which is what the Boot ROM itself does after a good
+signature: the APU is told the cartridge is running (mailbox = 1), the PPU is reset, the timers are off, `SP` = `$01FF`, and the same Work RAM trampoline (`$80:0000-0003`, `JMP` long to the entry point) runs
+the cartridge from its entry again, all in 94 CPU cycles. The HLE boot answers `COP #$F8` natively (`System::enterCartridge()`); the real Boot ROM has `svc_enter` (`ZPbootROM/def88186/handoff.def`);
+a test checks the two cost the same. A cartridge **without** the flag keeps the old reset: the Boot ROM runs again, verifies it and starts it (and zeroes the first KB of Work RAM; the NMI reset
+clears nothing).
+
+`zplink` gives every program a default handler: a 48-byte segment at `$00:FFD0` (`COP #$F8`, then a halt, with the NMI vector pointing at it) unless something already covers
+`$FFD0-$FFFF`, or `--no-vectors`. `zpbuild` sets the flag whenever the NMI vector is not empty (`--no-nmi-reset` leaves it off, `--nmi-reset` insists). A chunked (v3) trailer treats everything past
+`--codesize` as poison until the program verifies it, so a v3 cartridge's vector and handler are only usable at reset if they are inside the code: `zpbuild` leaves the flag off for one whose
+are not. The CPU's verified-chunk bits are cleared by the reset, as at power-on, so a v3 program verifies what it needs again from its entry. Test: `tools/test_soft_reset.sh`.
 
 ## Memory Map
 

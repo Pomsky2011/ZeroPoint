@@ -4,7 +4,7 @@ Fantasy console with custom PPU (graphics), APU (audio), and DEF88186 CPU.
 
 ## Status: emulator + Boot ROM done (retail and dev images); only ZPdevtools work and release engineering remain
 
-**All new revisions must be backwards compatible with revision 17** (`System::CORE_REVISION`, now 18 (additive: cartridge audio ROM); v1.0.0 is not out, so rev 17 broke compat on purpose: blits keep the palette bank + translucency they were *launched* with, palette banks, divide, affine/fill/line-triangle engines; rev 13 broke everything before it, rev 14 cartridge save RAM, 15 the opt-in math port, 16 the opt-in scaled blit). ROMs, movies and goldens that run on rev 17 must keep running identically.
+**All new revisions must be backwards compatible with revision 17** (`System::CORE_REVISION`, now 19; v1.0.0 is not out, so rev 19 (the reset button is an NMI, below) and rev 17 broke compat on purpose, and rev 18 (cartridge audio ROM) was additive: blits keep the palette bank + translucency they were *launched* with, palette banks, divide, affine/fill/line-triangle engines; rev 13 broke everything before it, rev 14 cartridge save RAM, 15 the opt-in math port, 16 the opt-in scaled blit). ROMs, movies and goldens that run on rev 17 must keep running identically.
 Don't change emulation behavior; if a change truly can't avoid it, ask first. Run `tools/run_tests.sh` (all suites, ~7 min).
 
 **Minimum requirements** (host running the emulator): 2 cores, PassMark single-thread rating of 1500.
@@ -109,6 +109,7 @@ Don't change emulation behavior; if a change truly can't avoid it, ask first. Ru
   bit 1, can't write it) makes `$D8003C-$D8003E` a 115200-baud UART (TX to a sink, `--serial-out/-in/-tcp`; RX recorded in movies) and
   makes signature checks always pass (HLE and the **dev** Boot ROM `ZPbootROM/build/bootrom_dev.bin`; the retail `bootrom.bin` never reads the latch). On a retail unit the port exists but nothing reads it. On a retail unit it is silent; only rev 13 movies replay
   (`MIN_COMPATIBLE_REVISION == CORE_REVISION`). `docs/debug-protocol.md`; tests `bin/test_serial`, `tools/test_serial.sh`, `bin/test_qt_serial`. Qt: same flags + Console menu (Dev Unit, Serial Console).
+- **NMI reset** (rev 19, header flags bit 2, `docs/zpb-format.md` "NMI reset"): the reset button resets the chips (RAM kept) and raises an NMI into the cartridge's `$00:FFFA` handler instead of running the Boot ROM; the handler ends in `COP #$F8` (enter the cartridge: HLE `System::enterCartridge`, real Boot ROM `svc_enter`, same 94 cycles). zplink adds a default handler segment at `$FFD0` (`--no-vectors` to skip), zpbuild sets the flag when the NMI vector is non-empty (`--no-nmi-reset`). A cartridge without the flag keeps the old reset. Test `tools/test_soft_reset.sh`.
 - **Boot ROM exception entries** (rev 12): both Boot ROMs have a fixed table at `$E0:0044` (ABORT/NMI/IRQ/BRK/COP, reached by a cartridge's own
   vector stubs: the CPU still reads every vector from the cartridge). Retail locks; the dev image asks the host for a handler image over the UART
   (`--exception-handler FILE`). A dev unit with the dev Boot ROM also raises ABORT for ROM writes / unmapped accesses (latch `$D8004C`). `docs/exceptions.md`;

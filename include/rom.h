@@ -35,6 +35,10 @@ constexpr size_t saveSizeForCode(unsigned code) { return code == 0 ? 0 : size_t(
 // Cartridge audio ROM (docs/zpb-format.md "Audio ROM"): header flags bit 1. The last `n` x 12 KiB of the ROM data (n = 1..18) are the audio ROM, one 12 KiB window per
 // AROM bank, and the last four bytes of the data hold n (little endian). A ROM without the flag has none.
 constexpr uint8_t AUDIO_ROM_FLAG = 0x02;
+
+// Soft reset through the cartridge's NMI (docs/zpb-format.md "NMI reset", revision 19): header flags bit 2 says the cartridge's NMI vector ($00:FFFA) is a handler to reset into. The
+// reset button then resets the chips and raises NMI instead of running the Boot ROM again; the usual handler is `COP #$F8` (enter the cartridge). zpbuild sets it by default.
+constexpr uint8_t NMI_RESET_FLAG = 0x04;
 constexpr size_t AUDIO_ROM_WINDOW = 12288;
 constexpr size_t AUDIO_ROM_MAX_BANKS = 18;
 
@@ -61,6 +65,8 @@ public:
     uint32_t getEntryPoint() const { return entryPoint; }
     // Bytes of battery SRAM the header asks for (0 = none).
     size_t getSaveSize() const { return saveSize; }
+    // The header says the NMI vector is a reset handler (NMI_RESET_FLAG).
+    bool getNmiReset() const { return nmiReset; }
     // The cartridge's audio ROM: `getAudioRomBanks()` windows of 12 KiB back to back (0 banks / nullptr = none). Points into the ROM data.
     size_t getAudioRomBanks() const { return audioBanks; }
     const uint8_t* getAudioRom() const { return audioBanks ? data.data() + audioOffset : nullptr; }
@@ -113,6 +119,7 @@ private:
     uint32_t entryPoint;
     size_t saveSize = 0;
     size_t audioBanks = 0;
+    bool nmiReset = false;
     size_t audioOffset = 0;
     std::string errorMessage;
     bool signedRom = false;
