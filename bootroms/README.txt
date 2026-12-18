@@ -1,5 +1,5 @@
 ZeroPoint Boot ROM and APU BIOS (binaries only; the source is not published)
-Built from ZPbootROM 319637c for ZeroPoint core revision 14.
+Built from ZPbootROM 8d49c2e for ZeroPoint core revision 19.
 License: public domain (CC0 1.0), see LICENSE.txt. The binaries only: the source is not part of that.
 
 In short:

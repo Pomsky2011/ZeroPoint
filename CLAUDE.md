@@ -4,7 +4,7 @@ Fantasy console with custom PPU (graphics), APU (audio), and DEF88186 CPU.
 
 ## Status: emulator + Boot ROM done (retail and dev images); only ZPdevtools work and release engineering remain
 
-**All new revisions must be backwards compatible with revision 17** (`System::CORE_REVISION`, now 19; v1.0.0 is not out, so rev 19 (the reset button is an NMI, below) and rev 17 broke compat on purpose, and rev 18 (cartridge audio ROM) was additive: blits keep the palette bank + translucency they were *launched* with, palette banks, divide, affine/fill/line-triangle engines; rev 13 broke everything before it, rev 14 cartridge save RAM, 15 the opt-in math port, 16 the opt-in scaled blit). ROMs, movies and goldens that run on rev 17 must keep running identically.
+**All new revisions must be backwards compatible with revision 19** (`System::CORE_REVISION`; v1.0.0 froze it). Before 1.0.0 the compat rule was broken on purpose three times: rev 13 (raster, broke everything before it), rev 17 (blits keep the palette bank + translucency they were *launched* with, palette banks, divide, affine/fill/line-triangle engines) and rev 19 (the reset button is an NMI, below); rev 14 cartridge save RAM, 15 the opt-in math port, 16 the opt-in scaled blit and 18 the cartridge audio ROM were additive. ROMs, movies and goldens that run on rev 19 must keep running identically.
 Don't change emulation behavior; if a change truly can't avoid it, ask first. Run `tools/run_tests.sh` (all suites, ~7 min).
 
 **Minimum requirements** (host running the emulator): 2 cores, PassMark single-thread rating of 1500.
