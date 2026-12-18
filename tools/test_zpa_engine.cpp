@@ -13,6 +13,8 @@
 //
 // --hle runs the emulator's built-in high-level BIOS instead of a BIOS image.
 // --wav out.wav also renders the MMP mixer's output (48 kHz, 16-bit stereo) for the whole run.
+// --profile FIRST:LAST FILE writes "PC cycles" lines: the APU cycles each program address cost during ticks FIRST..LAST (join with apuasm's APUASM_MAP label file).
+// --peek HEXADDR:LEN prints LEN bytes of APU memory from HEXADDR when the run ends ("peek $ADDR: xx xx ...", on stderr).
 // --timing prints the engine's real tick period (APU cycles) to stderr; --timing-all every tick's.
 #include "apu.h"
 #include <algorithm>
@@ -96,18 +98,24 @@ constexpr uint32_t AUDIO_RATE = 48000;
 
 int main(int argc, char** argv) {
     if (argc < 4) {
-        std::fprintf(stderr, "usage: %s <bios.bin|--hle> <pack.zpa> <ticks> [TICK=VALUE ...] [--timing] [--wav out.wav]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s <bios.bin|--hle> <pack.zpa> <ticks> [TICK=VALUE ...] [--timing] [--profile A:B FILE] [--peek ADDR:LEN] [--wav out.wav]\n", argv[0]);
         return 2;
     }
     const bool hle = !std::strcmp(argv[1], "--hle");
     const auto bios = hle ? std::vector<uint8_t>() : slurp(argv[1]);
     const auto pack = slurp(argv[2]);
     const int maxTicks = std::atoi(argv[3]);
+    int profFirst = 0, profLast = -1;
+    const char* profPath = nullptr;
+    unsigned peekAddr = 0, peekLen = 0;
+    std::map<uint16_t, uint64_t> prof;
     std::map<int, int> mailbox;
     bool timing = false, timingAll = false;
     const char* wavPath = nullptr;
     for (int i = 4; i < argc; i++) {
         if (!std::strcmp(argv[i], "--wav") && i + 1 < argc) wavPath = argv[++i];
+        else if (!std::strcmp(argv[i], "--profile") && i + 2 < argc) { profFirst = std::atoi(argv[i + 1]); const char* c = std::strchr(argv[i + 1], ':'); profLast = c ? std::atoi(c + 1) : profFirst; profPath = argv[i + 2]; i += 2; }
+        else if (!std::strcmp(argv[i], "--peek") && i + 1 < argc) { peekAddr = (unsigned)std::strtoul(argv[i + 1], nullptr, 16); const char* c = std::strchr(argv[i + 1], ':'); peekLen = c ? (unsigned)std::strtoul(c + 1, nullptr, 10) : 1; i++; }
         else if (!std::strcmp(argv[i], "--timing")) timing = true;
         else if (!std::strcmp(argv[i], "--timing-all")) timing = timingAll = true;
         else if (const char* eq = std::strchr(argv[i], '='))
@@ -167,14 +175,18 @@ int main(int argc, char** argv) {
     double nextSampleAt = 0;
     while (apu.getCycleCount() < guard) {
         ring[ringPos++ % 48] = apu.getPC();
+        const uint16_t pcBefore = apu.getPC();
+        const uint64_t cycBefore = apu.getCycleCount();
         apu.step();
-        if (wavPath)                                // one mixer sample per 1/48000 s of APU time
-            while ((double)apu.getCycleCount() >= nextSampleAt) {
-                apu.updateMMP();
+        if (profPath && started && lastTick >= profFirst && lastTick <= profLast) prof[pcBefore] += apu.getCycleCount() - cycBefore;
+        while ((double)apu.getCycleCount() >= nextSampleAt) {   // one mixer sample per 1/48000 s of APU time: the BIOS's tick clock is the stream port's read pointer
+            apu.updateMMP();
+            if (wavPath) {
                 pcm.push_back(apu.getMixedSampleLeft());
                 pcm.push_back(apu.getMixedSampleRight());
-                nextSampleAt += APU_HZ / AUDIO_RATE;
             }
+            nextSampleAt += APU_HZ / AUDIO_RATE;
+        }
         if (apu.isHalted()) break;
         const uint16_t pc = apu.getPC();
         const bool running = hle ? apu.hleEngineActive() : (pc >= ENGINE_BASE && pc < 0x8F00);
@@ -190,7 +202,7 @@ int main(int argc, char** argv) {
             break;
         }
         const int t = apu.readByte(TICK_ADDR) | (apu.readByte(TICK_ADDR + 1) << 8);
-        if (t != lastTick) {
+        if (t != lastTick && t > lastTick) {   // (a smaller one is the counter caught between its two bytes at a carry: the low byte already wrapped)
             if (t == 1) firstBoundary = apu.getCycleCount();
             if (lastTick >= 0 && timing) periods.push_back(apu.getCycleCount() - lastCycles);
             lastTick = t;
@@ -201,6 +213,15 @@ int main(int argc, char** argv) {
         }
     }
     for (const auto& l : tr.lines) std::puts(l.c_str());
+    if (peekLen) {
+        std::fprintf(stderr, "peek $%04X:", peekAddr);
+        for (unsigned i = 0; i < peekLen; i++) std::fprintf(stderr, " %02x", apu.readByte((uint16_t)(peekAddr + i)));
+        std::fprintf(stderr, "\n");
+    }
+    if (profPath) {
+        std::ofstream pf(profPath);
+        for (const auto& kv : prof) pf << std::hex << kv.first << std::dec << ' ' << kv.second << '\n';
+    }
     if (wavPath) {
         int peak = 0;
         for (int16_t v : pcm) peak = std::max(peak, std::abs((int)v));
