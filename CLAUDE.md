@@ -360,7 +360,7 @@ cd ZPdevtools/c_compiler && make
 ### Assemblers
 - **ppuasm**: PPU microcode
 - **apuasm**: APU programs
-- **cpuasm**: DEF88186 assembly (with `.include`)
+- **cpuasm**: DEF88186 assembly (with `.include`) ; `--syntax intel|att|clean` / `.syntax` = other spellings of the same instructions (front end to native, same bytes), `ZPdevtools/docs/cpu/dialects.md`, `tests/dialect/check.py`
 
 ### Linker + signer
 ```bash
