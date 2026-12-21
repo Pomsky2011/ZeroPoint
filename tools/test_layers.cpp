@@ -4,6 +4,8 @@
 // overflowed row: the "PPU must never lag" requirement is that bit staying clear.
 //   test_layers <layers.bin> [seed]
 //   LAYERS_SWEEP=1 test_layers ...   also sweeps the sprite load to find where the frame stops fitting
+//   LAYERS_SNAPSHOT=dir test_layers ... every judged case is also written to dir/caseNNNN.zphs: the PPU memory image, palette, tiles and the frame the microcode really drew
+//                                       (the test material for ZPhle, an HLE of the layers contract: it renders the same memory image without running any microcode)
 //   LAYERS_OVERLAY=1 test_layers ... the overlay layer (BG2) is on in every scene: a random 16 x 8 map and a scroll taken from each case's own scroll words
 #include "system.h"
 #include "zp_layers_window.h"
@@ -506,6 +508,39 @@ static void setControl(PPU& ppu, const int sc[4], int sprites) {
 }
 
 // run frames, then compare the last full latched frame; returns the mismatching pixel count
+// A snapshot of one judged case for ZPhle: "ZPHS", u32 version (1), u32 feature bits (what the scene uses beyond plain BG0/BG1), the PPU memory $0000-$FFFF as the PPU holds it
+// ($0000-$035F and $C000 up are zeros: microcode and open bus), the 256 palette words the scene was started with (the palette copy's memory is reused after RUN), the tiles
+// (4 banks x 256 x 64 bytes; the harness only fills the first 64 of each) and the frame the microcode drew (256 x 256 colour words).
+enum { SNAP_SPRITES = 1, SNAP_TEXT = 2, SNAP_WINDOW = 4, SNAP_OVERLAY = 8, SNAP_RASTER_X = 16, SNAP_RASTER_Y = 32, SNAP_BANKS = 64 };
+static void writeSnapshot(PPU& ppu, const Scene& scene, const uint16_t* frame) {
+    static const char* dir = std::getenv("LAYERS_SNAPSHOT");
+    static int n = 0;
+    if (!dir) return;
+    char path[512];
+    std::snprintf(path, sizeof path, "%s/case%04d.zphs", dir, n++);
+    FILE* f = std::fopen(path, "wb");
+    if (!f) { std::printf("cannot write %s\n", path); return; }
+    uint32_t feat = 0;
+    if (!scene.sprites.empty()) feat |= SNAP_SPRITES;
+    if (!scene.glyphs.empty()) feat |= SNAP_TEXT;
+    if (scene.hasWin || !scene.boxes.empty()) feat |= SNAP_WINDOW;
+    if (g_ovLive) feat |= SNAP_OVERLAY;
+    for (int l = 0; l < 2; l++) { if (g_mode[l] == 1) feat |= SNAP_RASTER_X; if (g_mode[l] == 2) feat |= SNAP_RASTER_Y; }
+    if (g_banksOn) feat |= SNAP_BANKS;
+    const uint32_t head[2] = {1, feat};
+    std::fwrite("ZPHS", 1, 4, f); std::fwrite(head, 4, 2, f);
+    std::vector<uint8_t> mem(65536, 0);
+    for (unsigned a = 0x0360; a < 0xC000; a++) mem[a] = ppu.readMemory(static_cast<uint16_t>(a));
+    std::fwrite(mem.data(), 1, mem.size(), f);
+    std::fwrite(scene.pal, 2, 256, f);
+    static uint8_t tiles[4][256][64];
+    std::memset(tiles, 0, sizeof tiles);
+    for (int b = 0; b < 4; b++) std::memcpy(tiles[b], scene.tiles[b], sizeof scene.tiles[b]);
+    std::fwrite(tiles, 1, sizeof tiles, f);
+    std::fwrite(frame, 2, 256 * 256, f);
+    std::fclose(f);
+}
+
 static int runCase(System& sys, const Scene& scene, const int sc[4], int frames, bool verbose, int* lateOut = nullptr) {
     PPU& ppu = sys.getPPU();
     for (int f = 0; f < frames; f++) {
@@ -519,9 +554,11 @@ static int runCase(System& sys, const Scene& scene, const int sc[4], int frames,
     int bad = 0, shown = 0;
     std::vector<Color32> row(256);
     int badBand[32] = {0};
+    std::vector<uint16_t> drawn(256 * 256);
     for (int y = 0; y < 256; y++) {
         sys.getDisplay().getScanline(y, row.data());
         for (int x = 0; x < 256; x++) {
+            drawn[y * 256 + x] = Display::color32To16(row[x]);
             if (Display::color32To16(row[x]) != want[y * 256 + x]) {
                 bad++; badBand[y / 8]++;
                 if (verbose && shown++ < 14) {
@@ -532,6 +569,7 @@ static int runCase(System& sys, const Scene& scene, const int sc[4], int frames,
             }
         }
     }
+    writeSnapshot(ppu, scene, drawn.data());
     if (bad && verbose) {
         std::printf("      bad pixels per band:");
         for (int b = 0; b < 32; b++) if (badBand[b]) std::printf(" %d:%d", b, badBand[b]);
