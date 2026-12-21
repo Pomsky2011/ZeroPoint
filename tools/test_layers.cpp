@@ -571,6 +571,73 @@ static void buildWindowScene(Scene& s, std::mt19937& rng, int id) {
     }
 }
 
+// pause and resume (docs/ppu/layers.md "Pause"), as a function so LAYERS_PAUSEONLY=1 can run it alone (the whole suite takes minutes)
+static void testPause(System& sys, Scene& scene, std::mt19937& rng, bool verbose) {
+    PPU& ppu = sys.getPPU();
+    {   // pause and resume (docs/ppu/layers.md "Pause"): RUN = 0 sends the PPU back to its upload state at the end of the frame in hand; the CPU's tile mailbox works as before the first start; RUN = 3 resumes
+        // WITHOUT loading the palette again (junk is put where the palette copy was, so a resume that read it would show). The reference is rendered from the scene with its tiles changed.
+        std::printf("== pause and resume: new tile pixels uploaded while the game runs\n");
+        g_mode[0] = g_mode[1] = 0; g_l0t = false; g_banksOn = false;
+        const Ov savedOv = g_ov; g_ov.on = false;                                // the junk goes where the overlay's map would be
+        clearWindow(scene); loadWindow(sys, scene);
+        auto waitFor = [&](uint16_t addr, uint16_t value, int maxSlices) {   // let the PPU run in slices of a sixteenth of a frame until the word has the value
+            for (int i = 0; i < maxSlices; i++) {
+                if ((ppu.readMemory(addr) | (ppu.readMemory(addr + 1) << 8)) == value) return true;
+                sys.runCycles(System::CYCLES_PER_FRAME / 16);
+            }
+            return (ppu.readMemory(addr) | (ppu.readMemory(addr + 1) << 8)) == value;
+        };
+        int pbad = 0, pruns = 0;
+        static const int pscrolls[][4] = {{3, 3, 5, 6}, {0, 0, 0, 0}, {457, 301, 130, 509}};
+        for (int round = 0; round < 6; round++) {
+            const int* sc = pscrolls[round % 3];
+            for (int tries = 0; tries < 60; tries++) {                           // the reference draws every sprite, so judge scenes the budget admits whole
+                addSprites(scene, rng, 10, 30, true);
+                if (loadSprites(sys, scene) == 0) break;
+            }
+            setControl(ppu, sc, 1);
+            for (int f = 0; f < 3; f++) sys.runCycles(System::CYCLES_PER_FRAME);
+            const int nchange = 1 + round * 3;                                   // 1, 4, 7, 10, 13, 16 tiles
+            std::vector<std::pair<int, int>> changed;
+            for (int k = 0; k < nchange; k++) {
+                const int b = static_cast<int>(rng() % 4), t = static_cast<int>(rng() % 64);
+                for (int px = 0; px < 64; px++) {
+                    int idx = static_cast<int>(rng() & 0xFF);
+                    if (b < 2 && idx % 16 == 0) idx++;
+                    scene.tiles[b][t][px] = static_cast<uint8_t>(idx);
+                }
+                changed.push_back({b, t});
+            }
+            w16(ppu, ZPL_CTRL_RUN, 0);                                           // pause
+            bool uploaded = true;
+            for (const auto& bt : changed) {
+                w16(ppu, ZPL_CTRL_TILEBANK, static_cast<uint16_t>(bt.first));
+                w16(ppu, ZPL_CTRL_TILEID, static_cast<uint16_t>(bt.second));
+                w16(ppu, ZPL_CTRL_TILEREQ, 1);
+                uploaded = uploaded && waitFor(ZPL_CTRL_TILEREQ, 2, 64);         // the PPU answers once it is idle: at most a frame later
+                for (int i = 0; i < 64; i++) ppu.writeMemory(static_cast<uint16_t>(0x0300 + i), scene.tiles[bt.first][bt.second][i]);
+                w16(ppu, ZPL_CTRL_TILEREQ, 3);
+                uploaded = uploaded && waitFor(ZPL_CTRL_TILEREQ, 0, 64);
+            }
+            for (int i = 0; i < 256; i++) w16(ppu, static_cast<uint16_t>(ZPL_PAL + 2 * i), static_cast<uint16_t>(0xBEEF ^ i));   // a palette reload would take this
+            w16(ppu, ZPL_CTRL_RUN, 3);                                           // resume
+            for (int f = 0; f < 2; f++) sys.runCycles(System::CYCLES_PER_FRAME);
+            w16(ppu, 0x0364, 0);                                                 // (no second setControl: it flips to the other frame block, which holds no sprites)
+            int status = 0;
+            const int bad = runCase(sys, scene, sc, 3, verbose, &status);
+            pruns++;
+            if (!uploaded || bad || (status & 3)) {
+                pbad++;
+                std::printf("  FAIL: round %d, %d tiles: uploads %s, %d wrong pixels, late/overflow bits %d\n", round, nchange, uploaded ? "served" : "NOT SERVED", bad, status & 3);
+            }
+            w16(ppu, 0x0364, 0);
+        }
+        std::printf("  %s: %d pauses, tiles changed through the mailbox and rendered right after the resume, %d failed\n", pbad == 0 ? "ok  " : "FAIL", pruns, pbad);
+        if (pbad) failures++;
+        g_ov = savedOv;
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) { std::fprintf(stderr, "usage: %s <layers.bin> [seed]\n", argv[0]); return 2; }
     const unsigned seed = argc > 2 ? std::atoi(argv[2]) : 1;
@@ -599,6 +666,7 @@ int main(int argc, char** argv) {
     ppu.loadMicrocode(code.data(), code.size(), 0);   // palette is loaded by the microcode itself, after the tile uploads
     ppu.setExecutionPointer(0);
 
+    if (std::getenv("LAYERS_PAUSEONLY")) { testPause(sys, scene, rng, verbose); std::printf("%s\n", failures ? "FAILED" : "all ok"); return failures ? 1 : 0; }
     struct Case { const char* name; int sc[4]; int sprites; int count; int budget; bool wide; };
     const Case cases[] = {
         {"BG only, tile-aligned scroll",            {0, 0, 0, 0},          0, 0, 0},
@@ -1085,6 +1153,9 @@ int main(int argc, char** argv) {
         clearWindow(scene); loadWindow(sys, scene);
     }
     }
+
+
+    if (!satOnly && !textOnly && !banksOnly) testPause(sys, scene, rng, verbose);
 
     if (std::getenv("LAYERS_SWEEP")) {
         std::printf("== sprite load sweep (fine scroll on both layers): where the frame stops fitting\n");
