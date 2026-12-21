@@ -496,6 +496,7 @@ bool MovieSession::applySave(const std::vector<uint8_t>& save, std::string& erro
 bool MovieSession::beginRecording(System& system, const RecordSetup& setup, std::string& error) {
     sys = &system;
     movie = Movie();
+    movie.coreRevision = system.getRevision();   // the machine's behaviour is what the movie pins
     movie.verifySignatures = setup.verifySignatures;
     movie.devUnit = setup.devUnit;
     movie.checkpointInterval = setup.checkpointInterval;
@@ -537,6 +538,7 @@ bool MovieSession::beginPlayback(System& system, const Movie& m, const RomLibrar
                 "-" + std::to_string(System::CORE_REVISION) + " (emulation changed; the movie will not replay)";
         return false;
     }
+    system.setRevision(m.coreRevision);   // a movie plays in the revision it was made on (before the machine is set up: a reset inside would behave by it)
     std::vector<uint8_t> boot, apu, cart;
     if (!m.hleBoot && !lib.read(m.bootRom, boot)) { error = "the boot ROM this movie pins (sha256 " + toHex(m.bootRom) + ") is not in the ROM library"; return false; }
     if (!m.hleApuBios && !lib.read(m.apuBios, apu)) { error = "the APU BIOS this movie pins (sha256 " + toHex(m.apuBios) + ") is not in the ROM library"; return false; }

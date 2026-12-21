@@ -100,6 +100,7 @@ void System::resetMachine(bool viaNmi) {
     ppu.reset();
     apu.reset();
     dma.reset();
+    if (revision >= RASTER_RESET_REVISION) display.reset();   // revision 20: the raster restarts with the master clock (19 kept its phase: a program read the old scanline after the reset button)
 
     masterCycleCount = 0;
     videoCycle = 0;

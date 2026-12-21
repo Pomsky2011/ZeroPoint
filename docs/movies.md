@@ -39,7 +39,9 @@ it stopped doing so.** (Why replay can't silently drift: `docs/determinism-proof
   "Palette banks and launch-time snapshots"), and added palette banks, a divide and the affine / fill / line-triangle engines. It replays only revision 17; movies from 13 to 16 are refused.
   Revision 18 added the cartridge audio ROM (`docs/zpb-format.md` "Audio ROM"), which exists only on a cartridge that carries one: movies from 17 replay.
   Revision 19 is a third deliberate break: the reset button gives a cartridge whose header sets the NMI reset flag an NMI instead of running the Boot ROM again (`docs/zpb-format.md` "NMI reset"),
-  and `COP #$F8` became "enter the cartridge". It replays only revision 19; movies from 18 and earlier are refused.
+  and `COP #$F8` became "enter the cartridge". Movies from 18 and earlier are refused.
+  Revision 20 restarts the display raster on a soft reset (`System::setRevision(19)` is the old behaviour: the raster kept its phase). Only a movie that presses the reset button can tell them apart,
+  so 19 movies still replay, in revision 19: a movie plays in the revision it says, and a recording says the revision of the machine it was made on (`--core-revision N` on `zeropoint_sdl`).
   A movie that uses the dev unit or `serial` events must say revision 11 or later.
 
 Movie time keeps counting while a halted CPU freezes the machine, and across resets, so a reset event on a halted machine

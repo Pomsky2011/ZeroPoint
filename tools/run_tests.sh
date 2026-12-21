@@ -72,6 +72,7 @@ if [ "$MODE" = all ]; then
     t test_determinism_hle "$BIN/test_determinism" none "$DEMO" 2
     t test_batched_hle "$BIN/test_batched" none "$DEMO" 2
     t fuzz_determinism_golden "$BIN/fuzz_determinism" "$LOG" --golden-check "$ZP/tools/determinism_golden.txt"
+    t fuzz_determinism_golden_r19 env FUZZ_REVISION=19 "$BIN/fuzz_determinism" "$LOG" --golden-check "$ZP/tools/determinism_golden_r19.txt"   # the old reset must still reproduce its digests bit for bit
     t test_movie "$BIN/test_movie" "$LOG"
     t test_movie_cli sh "$ZP/tools/test_movie_cli.sh"
     t test_soft_reset sh "$ZP/tools/test_soft_reset.sh"

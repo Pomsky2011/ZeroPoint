@@ -28,7 +28,8 @@ constexpr uint32_t ENTRIES = 0x804000, MARKER = 0x804010, KEPT = 0x804020, NMIS 
 struct Machine {
     System sys;
     bool ok = false;
-    explicit Machine(const std::string& boot, const std::string& rom) {
+    explicit Machine(const std::string& boot, const std::string& rom, uint32_t revision = System::CORE_REVISION) {
+        sys.setRevision(revision);
         if (boot != "none" && !sys.loadBootROM(boot)) { std::fprintf(stderr, "cannot load boot ROM %s\n", boot.c_str()); return; }
         sys.setVerifySignatures(true);
         if (!sys.loadROM(rom)) { std::fprintf(stderr, "cannot load %s\n", rom.c_str()); return; }
@@ -56,9 +57,9 @@ uint64_t resetToEntry(Machine& m) {
     return 0;
 }
 
-void flagged(const std::string& boot, const char* name, const std::string& rom, bool ownHandler) {
-    std::printf("%s cartridge, boot %s\n", name, boot == "none" ? "HLE" : "real");
-    Machine m(boot, rom);
+void flagged(const std::string& boot, const char* name, const std::string& rom, bool ownHandler, uint32_t revision = System::CORE_REVISION) {
+    std::printf("%s cartridge, boot %s, revision %u\n", name, boot == "none" ? "HLE" : "real", revision);
+    Machine m(boot, rom, revision);
     if (!m.ok) { check(false, "loads"); return; }
     int first = m.runToEntry(1, 1500);
     check(first >= 0, "enters its program after the boot");
@@ -66,7 +67,11 @@ void flagged(const std::string& boot, const char* name, const std::string& rom, 
     m.sys.getCPU().writeByte(KEPT, 0x5C);
     m.sys.getCPU().writeByte(MARKER, 0x00);
     uint64_t cyc = 0;
+    for (int i = 0; i < 100000; i++) m.sys.step();                           // the raster is mid-frame when the button goes down
+    const int rasterBefore = m.sys.getDisplay().getCurrentScanline();
     m.sys.softReset();
+    if (revision >= System::RASTER_RESET_REVISION) check(rasterBefore > 0 && m.sys.getDisplay().getCurrentScanline() == 0, "the display raster restarts with the master clock (scanline 0 right after the button)");
+    else check(rasterBefore > 0 && m.sys.getDisplay().getCurrentScanline() == rasterBefore, "revision 19: the display raster keeps its phase through the button");
     if (!ownHandler) cyc = resetToEntry(m);
     int again = m.runToEntry(2, 3);
     check(again >= 0, "the reset button re-enters it within 3 frames (the Boot ROM, with its splash, never ran)");
@@ -108,6 +113,8 @@ int main(int argc, char** argv) {
     const std::string boot = argv[1];
     flagged(boot, "default-vector", argv[2], false);
     flagged(boot, "own-handler", argv[3], true);
+    flagged(boot, "default-vector", argv[2], false, 19);          // the old reset: the raster keeps running
+    flagged(boot, "own-handler", argv[3], true, 19);
     unflagged(boot, argv[4]);
     std::printf("%s\n", failures ? "FAILED" : "all ok");
     return failures ? 1 : 0;

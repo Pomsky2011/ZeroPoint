@@ -153,8 +153,16 @@ public:
     // started, and the APU has a bank register ($0080). All of it exists only with an audio ROM, so everything recorded on 17 replays: MIN_COMPATIBLE_REVISION stays 17.
     // Revision 19 is a third deliberate break: the reset button (softReset) gives a cartridge whose header sets NMI_RESET_FLAG an NMI instead of running the Boot ROM again, and COP #$F8
     // became "enter the cartridge" (it returned at once). Nothing recorded on revision 18 or earlier replays (MIN_COMPATIBLE_REVISION = CORE_REVISION), and the rule restarts from 19.
-    static constexpr uint32_t CORE_REVISION = 19;
+    // Revision 20 fixes the reset button's video: softReset restarts the display raster with the master clock (it used to keep its phase, so right after the button a program read the old
+    // scanline and the picture stayed out of phase with the timers). It differs from 19 only for a program that is reset, so it is a switch, not a break: setRevision(19) is the old
+    // machine, bit for bit, and a movie plays in the revision it says (MIN_COMPATIBLE_REVISION stays 19). The Wii VC releases use 20.
+    static constexpr uint32_t CORE_REVISION = 20;
     static constexpr uint32_t MIN_COMPATIBLE_REVISION = 19;
+    static constexpr uint32_t RASTER_RESET_REVISION = 20;   // the first revision whose soft reset restarts the display raster
+
+    // Which revision's behaviour the machine has (a host setting, not machine state: not hashed). Default: this core's own. A movie sets it to its own revision when it plays, and stamps it when it records.
+    void setRevision(uint32_t r) { revision = r; }
+    uint32_t getRevision() const { return revision; }
 
     // Load a real Boot ROM image (bank $E0) - e.g. ZPbootROM's bootrom.bin, or a demo that never hands
     // off to a cartridge at all. Call reset() afterward to actually jump into it. Without one, System
@@ -465,6 +473,7 @@ private:
     // takes the chips back by waiting for vtDone == vtRequest; both directions are release/acquire.
     bool videoThreadWanted = false;
     bool idlePollSkip = false;           // host setting (not machine state, so not hashed): see setIdlePollSkip()
+    uint32_t revision = CORE_REVISION;   // host setting too: see setRevision()
     bool idleSkipOK = false;             // set only around the CPU's turn inside runCpuBurst(): the one place a skip is exact
     uint64_t idleSkipTarget = 0;         // ... and the cycle that run stops at
     bool trySkipIdle();

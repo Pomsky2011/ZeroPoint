@@ -261,6 +261,7 @@ std::vector<Checkpoint> run(const Scenario& sc, const std::string& romPath, Mode
     void* storage = ::operator new(sizeof(System), std::align_val_t(alignof(System)));
     if (fill >= 0) std::memset(storage, fill, sizeof(System));
     System* sys = new (storage) System();
+    if (const char* rev = std::getenv("FUZZ_REVISION")) sys->setRevision(static_cast<uint32_t>(std::atol(rev)));   // e.g. 19: the old machine must still reproduce the revision 19 goldens
     sys->setVerifySignatures(false);
     if (!sys->loadROM(romPath)) { std::fprintf(stderr, "cannot load %s\n", romPath.c_str()); std::exit(2); }
     sys->powerOn();

@@ -69,7 +69,7 @@ static int runTestPattern(Window& window) {
 int main(int argc, char** argv) {
     std::cout << "ZeroPoint Emulator\n";
     std::cout << "==================\n";
-    std::cout << "Usage: zeropoint_sdl [rom.rom] [--dev] [--scale N] [--boot boot.bin] [--apu-bios bios.bin] [--no-verify] [--no-idle-skip]\n";
+    std::cout << "Usage: zeropoint_sdl [rom.rom] [--dev] [--scale N] [--boot boot.bin] [--apu-bios bios.bin] [--no-verify] [--no-idle-skip] [--core-revision N]\n";
     std::cout << "       [--dev-unit [--serial-out FILE|-] [--serial-in FILE|-] [--serial-tcp PORT] [--exception-handler FILE]]\n";
     std::cout << "       [--two-players] [--speed] [--swap-rom rom.zpb]... [--record out.zpm [--author NAME]] [--play in.zpm [--roms PATH]...] [--frames N]\n";
     std::cout << "       [--save FILE | --no-save]   (battery save RAM: default is the ROM's name with .sav; movies never write it)\n";
@@ -87,6 +87,7 @@ int main(int argc, char** argv) {
     std::vector<std::string> serialOuts, serialIns;
     std::string exceptionHandler;                    // --exception-handler FILE: answers the dev Boot ROM's handler requests
     long serialTcpPort = -1;
+    uint32_t coreRevision = System::CORE_REVISION;   // --core-revision N: behave as revision N (MIN_COMPATIBLE_REVISION..CORE_REVISION)
     bool idleSkip = System::idlePollSkipDefault();   // --no-idle-skip turns the poll fast-forward off (docs/idle-poll-skip.md)
     bool twoPlayers = false;
     bool showSpeed = false;
@@ -113,6 +114,8 @@ int main(int argc, char** argv) {
             noVerify = true;   // run unsigned/badly signed ROMs (HLE boot only; a real --boot ROM decides for itself)
         } else if (std::strcmp(argv[i], "--no-idle-skip") == 0) {
             idleSkip = false;
+        } else if (std::strcmp(argv[i], "--core-revision") == 0 && i + 1 < argc) {
+            coreRevision = static_cast<uint32_t>(std::atol(argv[++i]));   // 19 = the reset button keeps the display raster running; 20 (default) restarts it
         } else if (std::strcmp(argv[i], "--speed") == 0) {
             showSpeed = true;
         } else if (std::strcmp(argv[i], "--two-players") == 0) {
@@ -163,6 +166,11 @@ int main(int argc, char** argv) {
     System system;
     system.setVideoThread(System::videoThreadDefault());   // PPU/display catch-up beside the CPU (2+ cores)
     system.setIdlePollSkip(idleSkip);
+    if (coreRevision < System::MIN_COMPATIBLE_REVISION || coreRevision > System::CORE_REVISION) {
+        std::cerr << "--core-revision: this core is revision " << System::CORE_REVISION << " and can be " << System::MIN_COMPATIBLE_REVISION << "-" << System::CORE_REVISION << "\n";
+        return 1;
+    }
+    system.setRevision(coreRevision);
     if (devMode) {
         system.setDevMode(true);
     }
