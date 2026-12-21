@@ -510,7 +510,8 @@ static void setControl(PPU& ppu, const int sc[4], int sprites) {
 // run frames, then compare the last full latched frame; returns the mismatching pixel count
 // A snapshot of one judged case for ZPhle: "ZPHS", u32 version (1), u32 feature bits (what the scene uses beyond plain BG0/BG1), the PPU memory $0000-$FFFF as the PPU holds it
 // ($0000-$035F and $C000 up are zeros: microcode and open bus), the 256 palette words the scene was started with (the palette copy's memory is reused after RUN), the tiles
-// (4 banks x 256 x 64 bytes; the harness only fills the first 64 of each) and the frame the microcode drew (256 x 256 colour words).
+// (4 banks x 256 x 64 bytes; the harness only fills the first 64 of each), the frame the microcode drew (256 x 256 colour words) and, from version 2, the eight palette banks
+// (8 x 256 words; bank 0 is the scene's own palette, 1-7 what the palette bank tests loaded).
 enum { SNAP_SPRITES = 1, SNAP_TEXT = 2, SNAP_WINDOW = 4, SNAP_OVERLAY = 8, SNAP_RASTER_X = 16, SNAP_RASTER_Y = 32, SNAP_BANKS = 64 };
 static void writeSnapshot(PPU& ppu, const Scene& scene, const uint16_t* frame) {
     static const char* dir = std::getenv("LAYERS_SNAPSHOT");
@@ -527,7 +528,7 @@ static void writeSnapshot(PPU& ppu, const Scene& scene, const uint16_t* frame) {
     if (g_ovLive) feat |= SNAP_OVERLAY;
     for (int l = 0; l < 2; l++) { if (g_mode[l] == 1) feat |= SNAP_RASTER_X; if (g_mode[l] == 2) feat |= SNAP_RASTER_Y; }
     if (g_banksOn) feat |= SNAP_BANKS;
-    const uint32_t head[2] = {1, feat};
+    const uint32_t head[2] = {2, feat};
     std::fwrite("ZPHS", 1, 4, f); std::fwrite(head, 4, 2, f);
     std::vector<uint8_t> mem(65536, 0);
     for (unsigned a = 0x0360; a < 0xC000; a++) mem[a] = ppu.readMemory(static_cast<uint16_t>(a));
@@ -538,6 +539,10 @@ static void writeSnapshot(PPU& ppu, const Scene& scene, const uint16_t* frame) {
     for (int b = 0; b < 4; b++) std::memcpy(tiles[b], scene.tiles[b], sizeof scene.tiles[b]);
     std::fwrite(tiles, 1, sizeof tiles, f);
     std::fwrite(frame, 2, 256 * 256, f);
+    uint16_t banks[8][256];
+    std::memcpy(banks[0], scene.pal, sizeof banks[0]);
+    for (int b = 1; b < 8; b++) std::memcpy(banks[b], g_bankPal[b], sizeof banks[b]);
+    std::fwrite(banks, 2, 8 * 256, f);
     std::fclose(f);
 }
 
