@@ -4,6 +4,7 @@
 // overflowed row: the "PPU must never lag" requirement is that bit staying clear.
 //   test_layers <layers.bin> [seed]
 //   LAYERS_SWEEP=1 test_layers ...   also sweeps the sprite load to find where the frame stops fitting
+//   LAYERS_OVERLAY=1 test_layers ... the overlay layer (BG2) is on in every scene: a random 16 x 8 map and a scroll taken from each case's own scroll words
 #include "system.h"
 #include "zp_layers_window.h"
 #include <algorithm>
@@ -24,11 +25,16 @@ struct Scene {
     std::vector<uint16_t> cells;   // sprite cells, 2 words each, at ZPL_SPRCELLS
     std::vector<ZPL_Box> boxes;    // the window layer's boxes, their cells (2 words each) in the pool at ZPL_WINCELLS, and the glass fill cell
     std::vector<uint16_t> wcells;
+    bool ovOn = false;             // the overlay layer: a 16 x 8 cell map (word0 = tile, word1 = bank|attrs|$1000), see drawOverlay
+    uint16_t ov[16 * 8][2];
     unsigned glassMode = ZPL_GLASS_AVERAGE;
     uint16_t fill[2] = {0, 0};
     unsigned char wintab[ZPL_WIN_TABLE_BYTES] = {0};   // what zpl_build_window made of the boxes: the reference draws from it
     bool hasWin = false;
 };
+
+static const bool g_ovMode = std::getenv("LAYERS_OVERLAY") != nullptr;
+static bool g_ovLive = false;   // setControl put the overlay in place for the case being run (not before the PPU has taken the palette, not under the palette bank tests): the reference draws it only then
 
 static void w16(PPU& ppu, uint16_t addr, uint16_t v) { ppu.writeMemory(addr, v & 0xFF); ppu.writeMemory(addr + 1, v >> 8); }
 
@@ -52,6 +58,17 @@ static Scene makeScene(std::mt19937& rng) {
         if (l == 1 && (rng() & 1)) attr |= 0x04;          // transparent (BG0 stays opaque so every pixel is defined)
         s.map[l][c][0] = static_cast<uint16_t>((rng() & 0xFF00) | (rng() % 64));
         s.map[l][c][1] = attr;
+    }
+    if (g_ovMode) {   // the overlay is always see-through (the queue's T flag), so its cells' own T bits and the palette's alpha-0 entries both leave holes
+        s.ovOn = true;
+        for (int c = 0; c < 16 * 8; c++) {
+            uint16_t attr = static_cast<uint16_t>((rng() % 4) | 0x1000);
+            if (rng() & 1) attr |= 0x08;
+            if (rng() & 1) attr |= 0x10;
+            if (rng() & 1) attr |= 0x04;
+            s.ov[c][0] = static_cast<uint16_t>((rng() & 0xFF00) | (rng() % 64));
+            s.ov[c][1] = attr;
+        }
     }
     return s;
 }
@@ -277,7 +294,23 @@ static void drawText(const Scene& s, std::vector<uint16_t>& frame) {
     }
 }
 
-// z-order, bottom to top: sprites behind BG0, BG0, sprites between, BG1, sprites above, the text, the window layer
+// The overlay layer (BG2): drawn after the sprites above both layers, before the text. Its scroll is made from the case's own scroll words so every case has its own
+// phase (any value 0..511: the microcode reduces X mod 128 and Y mod 64).
+static void ovScroll(const int sc[4], int& x, int& y) { x = (sc[0] * 7 + sc[3] * 3 + 5) & 511; y = (sc[1] * 5 + sc[2] * 11 + 9) & 511; }
+static void drawOverlay(const Scene& s, std::vector<uint16_t>& frame, const int sc[4]) {
+    if (!s.ovOn || !g_ovLive) return;
+    int ox, oy;
+    ovScroll(sc, ox, oy);
+    for (int sy = 0; sy < 256; sy++) for (int sx = 0; sx < 256; sx++) {
+        const int wx = (sx + ox) & 127, wy = (sy + oy) & 63;
+        const int c = (wy >> 3) * 16 + (wx >> 3);
+        bool t;
+        const uint16_t color = static_cast<uint16_t>(tilePixel(s, s.ov[c][0], static_cast<uint16_t>(s.ov[c][1] | 0x04), wx & 7, wy & 7, &t));
+        if (!t) frame[sy * 256 + sx] = color;
+    }
+}
+
+// z-order, bottom to top: sprites behind BG0, BG0, sprites between, BG1, sprites above, the overlay, the text, the window layer
 static bool g_banksOn = false;                 // per-band palette banks (ZPL_CTRL_PALBASE): g_bank[band] picks the palette g_bankPal[bank] (bank 0 = the scene's own)
 static int g_bank[32] = {0};
 static int g_palTable = 0;                     // which of the two reserved tables the CPU writes this time
@@ -290,6 +323,7 @@ static std::vector<uint16_t> referenceOne(const Scene& s, const int sc[4]) {
     drawSprites(s, frame, 1);
     drawLayer(s, frame, 1, sc);
     drawSprites(s, frame, 0);
+    drawOverlay(s, frame, sc);
     drawText(s, frame);
     drawWindow(s, frame);
     return frame;
@@ -325,8 +359,13 @@ static void uploadTile(PPU& ppu, int bank, int id, const uint8_t* px) {
     for (int i = 0; i < 64; i++) ppu.writeMemory(0x0300 + i, px[i]);
 }
 
+struct Ov { bool on = false; uint16_t map[16 * 8][2]; };
+static Ov g_ov;   // the overlay of the scene last loaded: setControl puts it in place once the PPU has taken the palette it shares its memory with
+
 static void loadScene(System& sys, const Scene& s) {
     PPU& ppu = sys.getPPU();
+    g_ov.on = s.ovOn;
+    std::memcpy(g_ov.map, s.ov, sizeof g_ov.map);
     for (int i = 0; i < 256; i++) w16(ppu, ZPL_PAL + 2 * i, s.pal[i]);
     for (int l = 0; l < 2; l++) for (int c = 0; c < 64 * 64; c++) {
         w16(ppu, (l ? ZPL_MAP1 : ZPL_MAP0) + 4 * c, s.map[l][c][0]);
@@ -448,6 +487,18 @@ static void setControl(PPU& ppu, const int sc[4], int sprites) {
             w16(ppu, static_cast<uint16_t>(end + 2 * i), g_tab[l][i] >> 3);
             w16(ppu, static_cast<uint16_t>(end + 2 * (ZPL_TABY_COLS + i)), g_tab[l][i] & 7);
         }
+    }
+    {   // the overlay: its map goes where the palette copy was, so only once the PPU runs (RUN was already set by an earlier call: it has read the palette). Off under the palette bank
+        // tests, which stage their palettes in the same place.
+        const bool running = ppu.readMemory(ZPL_CTRL_RUN) != 0 || ppu.readMemory(ZPL_CTRL_RUN + 1) != 0;
+        const bool on = g_ov.on && running && !g_banksOn;
+        g_ovLive = on;
+        if (on) for (int c = 0; c < 16 * 8; c++) { w16(ppu, static_cast<uint16_t>(ZPL_PAL + 4 * c), g_ov.map[c][0]); w16(ppu, static_cast<uint16_t>(ZPL_PAL + 4 * c + 2), g_ov.map[c][1]); }
+        int ox, oy;
+        ovScroll(sc, ox, oy);
+        w16(ppu, ZPL_CTRL_L2SCX, static_cast<uint16_t>(ox));
+        w16(ppu, ZPL_CTRL_L2SCY, static_cast<uint16_t>(oy));
+        w16(ppu, ZPL_CTRL_L2BASE, on ? ZPL_PAL : 0);
     }
     w16(ppu, ZPL_CTRL_LISTBASE, g_nextBase);                       // flip to the block just filled
     g_nextBase = g_nextBase == ZPL_LISTS ? ZPL_LISTS2 : ZPL_LISTS;   // and fill the other one next time

@@ -13,3 +13,7 @@ python3 "$LAYERS/gen_layers.py" > /dev/null
 for seed in "${@:-1 2 3}"; do
     "$BIN/test_layers" "$LAYERS/build/layers.bin" "$seed" | grep -E 'FAIL|all ok' | tail -1
 done
+echo "with the overlay layer on in every scene:"
+for seed in "${@:-1 2 3}"; do
+    LAYERS_OVERLAY=1 "$BIN/test_layers" "$LAYERS/build/layers.bin" "$seed" | grep -E 'FAIL|all ok' | tail -1
+done
