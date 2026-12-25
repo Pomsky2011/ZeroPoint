@@ -176,6 +176,7 @@ cmake --build . -j
 | Linux    | ARM64       | ✅ ARM64    | ✅    |
 | macOS    | ARM64 (Apple Silicon) | ✅ ARM64 | ✅ (native runner) |
 | macOS    | x86_64 (Intel) | ✅ x86-64 | ✅ (Rosetta cross-compile, experimental) |
+| Wii / Wii U (vWii) | PowerPC 750 (32-bit, big-endian) | ❌ none: runs as ZPhle, a separate high-level re-implementation that is checked against this emulator | ❌ (built by hand with devkitPPC) |
 
 macOS is CI-only — there's no local dev machine to verify against, and there's
 no `.app`/`.icns` packaging (plain executables only). See
